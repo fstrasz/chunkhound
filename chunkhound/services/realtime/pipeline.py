@@ -236,8 +236,14 @@ class RealtimePipelineMixin:
             self._next_source_generation
         )
         return self._next_source_generation
-    def _current_source_generation(self, file_path: Path | str) -> int | None:
-        normalized_path = str(self._normalize_mutation_path(file_path))
+    def _current_source_generation(
+        self, file_path: Path | str, *, keep_in_tree_spelling: bool = False
+    ) -> int | None:
+        normalized_path = str(
+            self._normalize_mutation_path(
+                file_path, keep_in_tree_spelling=keep_in_tree_spelling
+            )
+        )
         return self._latest_source_generation_by_path.get(normalized_path)
     def _refresh_pending_change_generation(
         self, file_path: Path | str, source_generation: int | None = None
@@ -302,8 +308,8 @@ class RealtimePipelineMixin:
 
         # By the delete's own name: a write to what a link now leads to is not
         # a newer version of the deleted file.
-        current_generation = self._latest_source_generation_by_path.get(
-            str(mutation.path)
+        current_generation = self._current_source_generation(
+            mutation.path, keep_in_tree_spelling=True
         )
         return (
             current_generation is not None

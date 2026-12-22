@@ -28,7 +28,6 @@ from chunkhound.core.exceptions import DatabaseError
 from chunkhound.core.index_format import INDEX_FORMAT_VERSION
 from chunkhound.core.models import Chunk, Embedding, File
 from chunkhound.core.types.common import ChunkType, Language
-from chunkhound.core.utils import normalize_path_for_lookup
 from chunkhound.core.utils.path_utils import normalize_path_for_delete
 
 # Import existing components that will be used by the provider
