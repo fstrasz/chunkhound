@@ -788,6 +788,62 @@ async def test_polling_keeps_known_files_until_a_complete_walk(
         await asyncio.gather(monitor, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_truncated_polling_walk_deletes_only_files_gone_from_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A walk cut off at the file limit does not show that an unseen file is gone."""
+    from chunkhound.services.realtime import pipeline
+
+    root = tmp_path / "repo"
+    kept, gone, replaced = (root / n for n in ("new/a.py", "gone.py", "old/a.py"))
+    for path in (kept, gone, replaced):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("X = 1\n", encoding="utf-8")
+    config = _build_config(root, tmp_path / "cut.duckdb", realtime_backend="polling")
+    services = create_services(tmp_path / "cut.duckdb", config)
+    service = RealtimeIndexingService(services, config)
+    service.watch_path = root.resolve()
+    service._debounce_delay = 0
+    monitor = asyncio.create_task(service._polling_monitor(root))
+
+    async def next_mutations(count: int) -> set[tuple[str, Path]]:
+        queued = [
+            await asyncio.wait_for(service.file_queue.get(), timeout=5)
+            for _ in range(count)
+        ]
+        return {(mutation.operation, mutation.path) for _, _, mutation in queued}
+
+    async def poll_truncated() -> None:
+        polled_at = service._last_poll_snapshot_at
+        async with asyncio.timeout(5):
+            while (
+                service._last_poll_snapshot_at == polled_at
+                or not service._last_poll_snapshot_truncated
+            ):
+                await asyncio.sleep(0.05)
+
+    try:
+        assert await next_mutations(3) == {
+            ("change", path) for path in (kept, gone, replaced)
+        }
+
+        monkeypatch.setattr(pipeline, "_POLLING_FILE_LIMIT", 0)
+        await poll_truncated()
+        await poll_truncated()
+        assert service.file_queue.empty()
+
+        gone.unlink()
+        shutil.rmtree(replaced.parent)
+        _link_directory(replaced.parent, kept.parent)
+        assert await next_mutations(2) == {("delete", gone), ("delete", replaced)}
+        await poll_truncated()
+        assert service.file_queue.empty()
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+
+
 @pytest.mark.parametrize("backend", ["watchdog", "watchman"])
 @pytest.mark.asyncio
 async def test_directory_replaced_by_link_loses_only_its_own_rows(
