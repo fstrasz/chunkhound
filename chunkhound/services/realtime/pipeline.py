@@ -172,7 +172,8 @@ class RealtimePipelineMixin:
         burst of rejected events does not pay for path resolution; it differs
         from full normalization only for a path that passes through a link whose
         target is also in the tree, or that the filesystem spells differently
-        (8.3 short names, letter case). It is for status bookkeeping only.
+        (8.3 short names, letter case). Deletes use it because they own the name
+        that is gone, not what a link created since then leads to.
         """
         path_obj = Path(file_path)
         base_dir = self.watch_path or getattr(self.config, "target_dir", None)
@@ -220,7 +221,10 @@ class RealtimePipelineMixin:
         return RealtimeMutation(
             mutation_id=self._next_mutation_id,
             operation=operation,
-            path=self._normalize_mutation_path(file_path),
+            path=self._normalize_mutation_path(
+                file_path,
+                keep_in_tree_spelling=operation in ("delete", "dir_delete"),
+            ),
             first_queued_at=first_queued_at or self._utc_now(),
             retry_count=retry_count,
             source_generation=source_generation,
@@ -296,7 +300,11 @@ class RealtimePipelineMixin:
         if mutation.source_generation is None:
             return False
 
-        current_generation = self._current_source_generation(mutation.path)
+        # By the delete's own name: a write to what a link now leads to is not
+        # a newer version of the deleted file.
+        current_generation = self._latest_source_generation_by_path.get(
+            str(mutation.path)
+        )
         return (
             current_generation is not None
             and current_generation > mutation.source_generation
@@ -1321,7 +1329,9 @@ class RealtimePipelineMixin:
         chunkless rows (binary, empty, or unparseable files) are still cleaned
         up alongside chunked rows.
         """
-        normalized_dir = self._normalize_mutation_path(dir_path)
+        normalized_dir = self._normalize_mutation_path(
+            dir_path, keep_in_tree_spelling=True
+        )
         absolute_dir = str(normalized_dir)
 
         base_root = self._path_filter_root(normalized_dir)
@@ -1351,7 +1361,7 @@ class RealtimePipelineMixin:
             accepted = await self._enqueue_mutation(
                 self._build_mutation(
                     "delete",
-                    file_path,
+                    base_root / file_path,
                     source_generation=source_generation,
                 )
             )

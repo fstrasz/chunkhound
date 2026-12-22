@@ -171,6 +171,22 @@ def normalize_path_for_lookup(
         )
 
 
+def normalize_path_for_delete(input_path: str | Path, base_dir: Path) -> str:
+    """Return the database path of a deleted file, by the name it had.
+
+    Unlike ``normalize_path_for_lookup``, this does not resolve links below
+    ``base_dir``: a link may have replaced a directory of the deleted file, and
+    following it would name the row of a file that still exists.
+    """
+    path_obj = Path(input_path)
+    if path_obj.is_absolute():
+        path_obj = lexical_absolute_path(path_obj)
+        for base in (base_dir, base_dir.resolve()):
+            if path_obj.is_relative_to(base):
+                return path_obj.relative_to(base).as_posix()
+    return normalize_path_for_lookup(path_obj, base_dir)
+
+
 def normalize_realtime_path(
     input_path: str | Path, base_dir: Path | None = None
 ) -> Path:

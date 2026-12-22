@@ -261,9 +261,7 @@ class SimpleEventHandler:
             if event_type == "created":
                 self._handle_path("dir_created", lexical_absolute_path(event.src_path))
             elif event_type == "deleted":
-                path = Path(normalize_file_path(event.src_path))
-                self._record_source_event("dir_deleted", path)
-                self._queue_event("dir_deleted", path)
+                self._handle_path("dir_deleted", lexical_absolute_path(event.src_path))
             return
 
         if event_type == "moved" and hasattr(event, "dest_path"):
@@ -277,6 +275,8 @@ class SimpleEventHandler:
         self._record_source_event(event_type, in_tree)
         if event_type == "dir_created":
             admitted = not self._path_filter.excludes_directory(in_tree)
+        elif event_type == "dir_deleted":
+            admitted = True
         else:
             admitted = self._path_filter.should_index(in_tree, check_target=False)
             if self._admission_callback is not None:

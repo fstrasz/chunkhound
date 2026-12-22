@@ -8,7 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from watchdog.events import FileCreatedEvent, FileDeletedEvent, FileModifiedEvent
+from watchdog.events import (
+    DirDeletedEvent,
+    FileCreatedEvent,
+    FileDeletedEvent,
+    FileModifiedEvent,
+)
 
 import chunkhound.core.utils.path_utils as path_utils_module
 from chunkhound.core.config.config import Config
@@ -781,6 +786,94 @@ async def test_polling_keeps_known_files_until_a_complete_walk(
     finally:
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
+
+
+@pytest.mark.parametrize("backend", ["watchdog", "watchman"])
+@pytest.mark.asyncio
+async def test_directory_replaced_by_link_loses_only_its_own_rows(
+    tmp_path: Path, backend: str
+) -> None:
+    """The deletes of `old/` are handled after `old -> new` exists. They own the
+    rows under old/, never the rows of the files the link now leads to."""
+    root = tmp_path / "repo"
+    names = ["old/a.py", "old/sub/c.py", "new/a.py", "new/b.py", "new/sub/c.py"]
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("X = 1\n", encoding="utf-8")
+    db_path = tmp_path / "replaced.duckdb"
+    config = _build_config(root, db_path, realtime_backend=backend)
+    services = create_services(db_path, config)
+    provider = services.provider
+    provider.connect()
+    service = RealtimeIndexingService(services, config)
+    service.watch_path = root.resolve()
+    tasks: list[asyncio.Task[None]] = []
+
+    def rows() -> set[str]:
+        return set(provider.list_file_paths_under_directory("old")) | set(
+            provider.list_file_paths_under_directory("new")
+        )
+
+    try:
+        for name in names:
+            _seed_indexed_file(provider, root, root / name)
+        shutil.rmtree(root / "old")
+        _link_directory(root / "old", root / "new")
+
+        # old/sub/c.py has no event of its own: its directory's event covers it.
+        # The write to new/a.py is newer than the deletes and must not cancel them.
+        if backend == "watchdog":
+            handler = SimpleEventHandler(
+                service.event_queue,
+                config=config,
+                loop=asyncio.get_running_loop(),
+                root_path=service.watch_path,
+                queue_result_callback=service._handle_queue_result,
+                admission_callback=service._should_admit_realtime_event,
+            )
+            handler.dispatch(FileDeletedEvent(str(root / "old" / "a.py")))
+            handler.dispatch(DirDeletedEvent(str(root / "old" / "sub")))
+            handler.dispatch(DirDeletedEvent(str(root / "old")))
+            handler.dispatch(FileModifiedEvent(str(root / "new" / "a.py")))
+        else:
+            adapter = WatchmanRealtimeAdapter(service)
+            adapter._path_filter = RealtimePathFilter(config=config, root_path=root)
+            adapter._translate_subscription_pdu(
+                {
+                    "subscription": "chunkhound-live-indexing",
+                    "clock": "c:0:51",
+                    "files": [
+                        {"name": "old/a.py", "exists": False, "type": "f"},
+                        {"name": "old/sub", "exists": False, "type": "d"},
+                        {"name": "old", "exists": False, "type": "d"},
+                        {"name": "new/a.py", "exists": True, "type": "f"},
+                    ],
+                },
+                WatchmanSubscriptionScope(
+                    requested_path=root,
+                    watch_root=root.resolve(),
+                    relative_root=None,
+                    scope_kind="primary",
+                ),
+            )
+        await asyncio.sleep(0)
+
+        tasks.append(asyncio.create_task(service._consume_events()))
+        await asyncio.wait_for(service.event_queue.join(), timeout=5)
+        tasks.append(asyncio.create_task(service._process_loop()))
+        deadline = asyncio.get_running_loop().time() + 5
+        while (
+            any(name.startswith("old/") for name in rows())
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.05)
+        assert rows() == {"new/a.py", "new/b.py", "new/sub/c.py"}
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await service.stop()
+        provider.disconnect()
 
 
 @pytest.mark.asyncio

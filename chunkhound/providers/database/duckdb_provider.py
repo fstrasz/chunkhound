@@ -29,6 +29,7 @@ from chunkhound.core.index_format import INDEX_FORMAT_VERSION
 from chunkhound.core.models import Chunk, Embedding, File
 from chunkhound.core.types.common import ChunkType, Language
 from chunkhound.core.utils import normalize_path_for_lookup
+from chunkhound.core.utils.path_utils import normalize_path_for_delete
 
 # Import existing components that will be used by the provider
 from chunkhound.embeddings import EmbeddingManager
@@ -3141,7 +3142,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         normalized_paths: list[str] = []
         seen_paths: set[str] = set()
         for file_path in file_paths:
-            normalized_path = normalize_path_for_lookup(file_path, base_dir)
+            normalized_path = normalize_path_for_delete(file_path, base_dir)
             if normalized_path in seen_paths:
                 continue
             normalized_paths.append(normalized_path)
