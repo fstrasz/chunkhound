@@ -877,7 +877,7 @@ async def test_directory_replaced_by_link_loses_only_its_own_rows(
         _link_directory(root / "old", root / "new")
 
         # old/sub/c.py has no event of its own: its directory's event covers it.
-        # The write to new/a.py is newer than the deletes and must not cancel them.
+        # The write to new/sub/c.py is newer and must not cancel that delete.
         if backend == "watchdog":
             handler = SimpleEventHandler(
                 service.event_queue,
@@ -890,7 +890,7 @@ async def test_directory_replaced_by_link_loses_only_its_own_rows(
             handler.dispatch(FileDeletedEvent(str(root / "old" / "a.py")))
             handler.dispatch(DirDeletedEvent(str(root / "old" / "sub")))
             handler.dispatch(DirDeletedEvent(str(root / "old")))
-            handler.dispatch(FileModifiedEvent(str(root / "new" / "a.py")))
+            handler.dispatch(FileModifiedEvent(str(root / "new" / "sub" / "c.py")))
         else:
             adapter = WatchmanRealtimeAdapter(service)
             adapter._path_filter = RealtimePathFilter(config=config, root_path=root)
@@ -902,7 +902,7 @@ async def test_directory_replaced_by_link_loses_only_its_own_rows(
                         {"name": "old/a.py", "exists": False, "type": "f"},
                         {"name": "old/sub", "exists": False, "type": "d"},
                         {"name": "old", "exists": False, "type": "d"},
-                        {"name": "new/a.py", "exists": True, "type": "f"},
+                        {"name": "new/sub/c.py", "exists": True, "type": "f"},
                     ],
                 },
                 WatchmanSubscriptionScope(
