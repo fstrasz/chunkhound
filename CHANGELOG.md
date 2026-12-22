@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Removed
 
 ### Fixed
+- Realtime indexing removes a deleted directory’s entries and keeps the target files indexed when a symlink replaces the directory, including when the watch root is itself a link.
 - **Polling keeps its last good snapshot when path filtering fails.** A failed walk reports an error and queues no deletes. New-directory indexing reports the same failure. (#485)
 - **Watchdog still removes indexed files on explicit deletes when the ignore engine is unavailable.** A replacement link at the deleted name cannot redirect cleanup. (#485)
 - Polling reports truncation only when more than 5,000 candidate files exist. Realtime checks without configuration also apply language filtering to resolved link targets. (#485)

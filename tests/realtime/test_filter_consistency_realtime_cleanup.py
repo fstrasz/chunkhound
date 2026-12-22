@@ -8,7 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from watchdog.events import FileCreatedEvent, FileDeletedEvent, FileModifiedEvent
+from watchdog.events import (
+    DirDeletedEvent,
+    FileCreatedEvent,
+    FileDeletedEvent,
+    FileModifiedEvent,
+)
 
 import chunkhound.core.utils.path_utils as path_utils_module
 from chunkhound.core.config.config import Config
@@ -499,7 +504,7 @@ async def test_delete_through_a_linked_directory_is_admitted_alike_by_both_backe
             ),
         )
 
-        assert watchdog_queue.get_nowait() == ("deleted", deleted.resolve())
+        assert watchdog_queue.get_nowait() == ("deleted", deleted)
         assert service.event_queue.get_nowait() == ("deleted", deleted)
     finally:
         services.provider.disconnect()
@@ -843,15 +848,150 @@ async def test_truncated_polling_walk_deletes_missing_and_excluded_files(
         await asyncio.gather(monitor, return_exceptions=True)
 
 
-@pytest.mark.asyncio
-async def test_watchman_polling_fallback_keeps_linked_root_keys(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _force_watchman_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     from chunkhound.watchman import PrivateWatchmanSidecar
 
     async def unavailable(self):
         raise RuntimeError("sidecar unavailable")
 
+    config.indexing = config.indexing.model_copy(update={"realtime_backend": None})
+    monkeypatch.setattr(
+        "chunkhound.services.realtime.service.default_realtime_backend_for_current_install",
+        lambda: "watchman",
+    )
+    monkeypatch.setattr(PrivateWatchmanSidecar, "start", unavailable)
+
+
+@pytest.mark.parametrize("backend", ["watchdog", "watchman", "polling", "fallback"])
+@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
+@pytest.mark.asyncio
+async def test_directory_replaced_by_link_loses_only_its_own_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, linked: bool
+) -> None:
+    real = tmp_path.resolve() / "repo"
+    names = {"old/a.py", "old/sub/c.py", "new/a.py", "new/b.py", "new/sub/c.py"}
+    for name in names:
+        (real / name).parent.mkdir(parents=True, exist_ok=True)
+        (real / name).write_text("X = 1\n", encoding="utf-8")
+    root = real
+    if linked:
+        root = tmp_path / "linked"
+        _link_directory(root, real)
+
+    db = tmp_path / "replaced.duckdb"
+    config = _build_config(
+        root, db, realtime_backend="polling" if backend == "fallback" else backend
+    )
+    if backend == "fallback":
+        _force_watchman_fallback(config, monkeypatch)
+
+    services = create_services(db, config)
+    provider = services.provider
+    provider.connect()
+    service = RealtimeIndexingService(services, config)
+
+    def rows() -> set[str]:
+        return {row["path"] for row in provider.execute_query("SELECT path FROM files")}
+
+    try:
+        if backend in {"polling", "fallback"}:
+            await service.start(root)
+            assert (await service.get_health())["effective_backend"] == "polling"
+            for name in names:
+                assert await service.wait_for_file_indexed(root / name)
+        else:
+            for name in names:
+                await services.indexing_coordinator.process_file(
+                    root / name, skip_embeddings=True
+                )
+        assert rows() == names
+        (real / "old").rename(tmp_path / "aside")
+        _link_directory(real / "old", real / "new")
+
+        # Deliver deletes after the swap. Only the directory event covers
+        # old/sub/c.py, and the newer write to new/sub/c.py must not cancel it.
+        if backend == "watchdog":
+            service.watch_path = root.resolve()
+            handler = SimpleEventHandler(
+                service.event_queue,
+                config=config,
+                loop=asyncio.get_running_loop(),
+                root_path=service.watch_path,
+                queue_result_callback=service._handle_queue_result,
+                admission_callback=service._should_admit_realtime_event,
+            )
+            handler.dispatch(FileDeletedEvent(str(real / "old/a.py")))
+            handler.dispatch(DirDeletedEvent(str(real / "old/sub")))
+            handler.dispatch(DirDeletedEvent(str(real / "old")))
+            handler.dispatch(FileModifiedEvent(str(real / "new/sub/c.py")))
+            await asyncio.sleep(0)
+        elif backend == "watchman":
+            service.watch_path = root
+            adapter = WatchmanRealtimeAdapter(service)
+            adapter._path_filter = RealtimePathFilter(config=config, root_path=root)
+            adapter._translate_subscription_pdu(
+                {
+                    "subscription": "chunkhound-live-indexing",
+                    "clock": "c:0:51",
+                    "files": [
+                        {"name": "old/a.py", "exists": False, "type": "f"},
+                        {"name": "old/sub", "exists": False, "type": "d"},
+                        {"name": "old", "exists": False, "type": "d"},
+                        {"name": "new/sub/c.py", "exists": True, "type": "f"},
+                    ],
+                },
+                WatchmanSubscriptionScope(
+                    requested_path=root,
+                    watch_root=real,
+                    relative_root=None,
+                    scope_kind="primary",
+                ),
+            )
+        if backend in {"watchdog", "watchman"}:
+            service.event_consumer_task = asyncio.create_task(service._consume_events())
+            await asyncio.wait_for(service.event_queue.join(), timeout=5)
+            service.process_task = asyncio.create_task(service._process_loop())
+
+        deadline = asyncio.get_running_loop().time() + 5
+        while (
+            any(name.startswith("old/") for name in rows())
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.05)
+        assert rows() == {"new/a.py", "new/b.py", "new/sub/c.py"}
+    finally:
+        await service.stop()
+        provider.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_provider_deletes_missing_file_through_existing_directory_link(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    target = root / "new/a.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("X = 1\n", encoding="utf-8")
+    _link_directory(root / "alias", target.parent)
+    alias = root / "alias/a.py"
+    db = tmp_path / "alias.duckdb"
+    services = create_services(db, _build_config(root, db))
+    provider = services.provider
+    provider.connect()
+    try:
+        await services.indexing_coordinator.process_file(alias, skip_embeddings=True)
+        assert provider.get_file_by_path("new/a.py") is not None
+        target.unlink()
+        assert provider.delete_file_completely(str(alias))
+        assert provider.get_file_by_path("new/a.py") is None
+    finally:
+        provider.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_watchman_polling_fallback_keeps_linked_root_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     real = tmp_path / "real"
     (real / "src").mkdir(parents=True)
     (real / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
@@ -859,12 +999,7 @@ async def test_watchman_polling_fallback_keeps_linked_root_keys(
     _link_directory(linked, real)
     db = tmp_path / "fallback.duckdb"
     config = _build_config(linked, db)
-    config.indexing = config.indexing.model_copy(update={"realtime_backend": None})
-    monkeypatch.setattr(
-        "chunkhound.services.realtime.service.default_realtime_backend_for_current_install",
-        lambda: "watchman",
-    )
-    monkeypatch.setattr(PrivateWatchmanSidecar, "start", unavailable)
+    _force_watchman_fallback(config, monkeypatch)
     services = create_services(db, config)
     services.provider.connect()
     service = RealtimeIndexingService(services, config)

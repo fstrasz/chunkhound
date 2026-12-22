@@ -31,6 +31,9 @@ _POLLING_FILE_LIMIT = 5_000
 
 
 class RealtimePipelineMixin:
+    watch_path: Path | None
+    _latest_source_generation_by_path: dict[str, int]
+
     def _emit_status_update(self) -> None:
         try:
             if self._status_callback:
@@ -51,7 +54,11 @@ class RealtimePipelineMixin:
             count_event=True,
         )
     def _record_accepted_event(self, event_type: str, file_path: Path | str) -> None:
-        normalized_path = str(self._normalize_mutation_path(file_path))
+        normalized_path = (
+            str(file_path)
+            if event_type in {"deleted", "dir_deleted"}
+            else str(self._normalize_mutation_path(file_path))
+        )
         source_generation = self._advance_source_generation(normalized_path)
         self._refresh_pending_change_generation(normalized_path, source_generation)
         self._last_accepted_event_at = self._utc_now()
@@ -124,7 +131,8 @@ class RealtimePipelineMixin:
         if event_type != "deleted":
             return False
         try:
-            return self.services.provider.get_file_by_path(str(file_path)) is not None
+            key = self._delete_db_key(file_path)
+            return self.services.provider.get_file_by_path(key) is not None
         except Exception as error:
             logger.warning(
                 f"Realtime delete admission lookup failed for {file_path}: {error}"
@@ -220,30 +228,50 @@ class RealtimePipelineMixin:
         return RealtimeMutation(
             mutation_id=self._next_mutation_id,
             operation=operation,
-            path=self._normalize_mutation_path(file_path),
+            path=(
+                self._path_filter_root() / file_path
+                if operation in {"delete", "dir_delete"}
+                else self._normalize_mutation_path(file_path)
+            ),
             first_queued_at=first_queued_at or self._utc_now(),
             retry_count=retry_count,
             source_generation=source_generation,
         )
+    def _entry_key(self, file_path: Path | str) -> str:
+        """Use the name under the watch root, even if it now leads elsewhere."""
+        if self.watch_path is None:
+            return str(file_path)
+        return Path(file_path).relative_to(self.watch_path).as_posix()
+
+    def _delete_db_key(self, file_path: Path) -> str:
+        if self.watch_path is None:
+            return str(file_path)
+        # A watch can cover a subdirectory of the indexed project. Resolve
+        # only the root, never the entry or any of its parents below it.
+        base = self.services.provider.get_base_directory()
+        key = self._entry_key(file_path)
+        if self.watch_path == base:
+            return key
+        prefix = self.watch_path.resolve().relative_to(base)
+        return (prefix / key).as_posix()
+
     def _advance_source_generation(self, file_path: Path | str) -> int:
-        normalized_path = str(self._normalize_mutation_path(file_path))
+        normalized_path = self._entry_key(file_path)
         self._next_source_generation += 1
         self._latest_source_generation_by_path[normalized_path] = (
             self._next_source_generation
         )
         return self._next_source_generation
     def _current_source_generation(self, file_path: Path | str) -> int | None:
-        normalized_path = str(self._normalize_mutation_path(file_path))
+        normalized_path = self._entry_key(file_path)
         return self._latest_source_generation_by_path.get(normalized_path)
     def _refresh_pending_change_generation(
         self, file_path: Path | str, source_generation: int | None = None
     ) -> None:
-        normalized_path = str(self._normalize_mutation_path(file_path))
+        normalized_path = str(file_path)
         current_generation = source_generation
         if current_generation is None:
-            current_generation = self._latest_source_generation_by_path.get(
-                normalized_path
-            )
+            current_generation = self._current_source_generation(file_path)
         if current_generation is None:
             return
 
@@ -993,6 +1021,7 @@ class RealtimePipelineMixin:
         # Track both mtime and size so Windows polling catches overwrites that
         # fail to advance mtime reliably on CI filesystems.
         known_files: dict[Path, tuple[int, int]] = {}
+        scan_root = watch_path.resolve()
 
         # Use a shorter interval during the first few seconds to ensure
         # freshly created files are detected quickly after startup/fallback.
@@ -1021,8 +1050,11 @@ class RealtimePipelineMixin:
                             "files to avoid event-loop starvation"
                         )
 
-                    for file_path, current_fingerprint in current_files.items():
-                        if file_path not in known_files:
+                    for scanned_path, current_fingerprint in current_files.items():
+                        if known_files.get(scanned_path) == current_fingerprint:
+                            continue
+                        file_path = watch_path / scanned_path.relative_to(scan_root)
+                        if scanned_path not in known_files:
                             logger.debug(f"Polling detected new file: {file_path}")
                             self._debug(f"polling detected new file: {file_path}")
                             self._record_source_event("created", file_path)
@@ -1041,7 +1073,7 @@ class RealtimePipelineMixin:
                                     file_path,
                                     source_generation,
                                 )
-                        elif known_files[file_path] != current_fingerprint:
+                        else:
                             logger.debug(f"Polling detected modified file: {file_path}")
                             self._debug(f"polling detected modified file: {file_path}")
                             self._record_source_event("modified", file_path)
@@ -1062,7 +1094,8 @@ class RealtimePipelineMixin:
                                 )
 
                     # Check for deleted files.
-                    for file_path in deleted:
+                    for scanned_path in deleted:
+                        file_path = watch_path / scanned_path.relative_to(scan_root)
                         logger.debug(f"Polling detected deleted file: {file_path}")
                         self._record_source_event("deleted", file_path)
                         self._record_accepted_event("deleted", file_path)
@@ -1307,7 +1340,9 @@ class RealtimePipelineMixin:
     async def remove_file(self, file_path: Path) -> None:
         """Remove file from database."""
         logger.debug(f"Removing file from database: {file_path}")
-        await self.services.provider.delete_file_completely_async(str(file_path))
+        await self.services.provider.delete_file_completely_async(
+            self._delete_db_key(file_path)
+        )
         self._debug(f"removed file from database: {file_path}")
         normalized = normalize_file_path(file_path)
         async with self._file_condition:
@@ -1348,14 +1383,13 @@ class RealtimePipelineMixin:
         chunkless rows (binary, empty, or unparseable files) are still cleaned
         up alongside chunked rows.
         """
-        normalized_dir = self._normalize_mutation_path(dir_path)
+        normalized_dir = self._path_filter_root() / dir_path
         absolute_dir = str(normalized_dir)
-
-        base_root = self._path_filter_root(normalized_dir)
-        try:
-            relative_dir = normalized_dir.relative_to(base_root).as_posix()
-        except ValueError:
-            relative_dir = absolute_dir
+        relative_dir = (
+            self._delete_db_key(normalized_dir)
+            if self.watch_path is not None
+            else normalized_dir.relative_to(self._path_filter_root()).as_posix()
+        )
 
         provider = self.services.provider
         list_paths = getattr(provider, "list_file_paths_under_directory", None)
@@ -1375,10 +1409,13 @@ class RealtimePipelineMixin:
         for file_path in file_paths:
             if not file_path:
                 continue
+            child = Path(file_path)
+            if not child.is_absolute():
+                child = normalized_dir / child.relative_to(relative_dir)
             accepted = await self._enqueue_mutation(
                 self._build_mutation(
                     "delete",
-                    file_path,
+                    child,
                     source_generation=source_generation,
                 )
             )
@@ -1499,7 +1536,7 @@ class RealtimePipelineMixin:
         )
         try:
             await self.services.provider.delete_files_batch_async(
-                [str(mutation.path) for mutation in executable_mutations]
+                [self._delete_db_key(item.path) for item in executable_mutations]
             )
             for mutation in executable_mutations:
                 self._record_processing_finished(mutation.path, completed=True)

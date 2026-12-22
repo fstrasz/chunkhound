@@ -261,7 +261,7 @@ class SimpleEventHandler:
             if event_type == "created":
                 self._handle_path("dir_created", lexical_absolute_path(event.src_path))
             elif event_type == "deleted":
-                path = Path(normalize_file_path(event.src_path))
+                path = lexical_absolute_path(event.src_path)
                 self._record_source_event("dir_deleted", path)
                 self._queue_event("dir_deleted", path)
             return

@@ -213,18 +213,19 @@ class RealtimePathFilter:
 
     def watchdog_path(self, path: Path, event_type: str) -> Path | None:
         """Return the queue path for a lexically admitted watchdog event."""
+        if event_type == "deleted":
+            # Check containment, but a replacement link anywhere below the root
+            # cannot tell us which entry was deleted.
+            entry = self._engine_path(path)
+            if entry.parent.resolve().is_relative_to(self._engine_root):
+                return entry
+            return None
         if not self._ensure_engine() or self._engine is None:
-            if event_type == "deleted":
-                # Resolve the parent only. A replacement link cannot own the delete.
-                parent = path.parent.resolve()
-                if parent.is_relative_to(self._engine_root):
-                    return parent / path.name
             return None
         return self._engine.realtime_target(
             self._engine_path(path),
             self._includes,
             is_dir=event_type == "dir_created",
-            deleted=event_type == "deleted",
         )
 
     def walk_files(
