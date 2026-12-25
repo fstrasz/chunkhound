@@ -1648,9 +1648,9 @@ class DuckDBProvider(SerialDatabaseProvider):
                 f"({_SCHEMA_VERSION_TABLE_COLUMNS})"
             )
 
-            self._executor.connect_step = "schema creation (CREATE TABLE files)"
+            self._executor.connect_step = "schema creation (files table setup)"
             self._executor_materialize_files_table(conn, state)
-            self._executor.connect_step = "schema creation (CREATE TABLE chunks)"
+            self._executor.connect_step = "schema creation (chunks table setup)"
             self._executor_materialize_chunks_table(conn, state)
             self._executor.connect_step = "schema creation (embeddings sequence)"
             conn.execute("CREATE SEQUENCE IF NOT EXISTS embeddings_id_seq")
