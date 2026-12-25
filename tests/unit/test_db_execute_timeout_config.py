@@ -331,6 +331,6 @@ def test_slow_connect_outlasts_ordinary_limit_and_timeout_names_step(
             stalled.disconnect()
     assert re.fullmatch(
         r"Operation 'connect' timed out after \d+\.\d s "
-        r"during schema creation \(CREATE TABLE files\)",
+        r"during schema creation \(files table setup\)",
         str(raised.value),
     )
