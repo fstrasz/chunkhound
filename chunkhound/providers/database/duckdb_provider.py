@@ -309,13 +309,16 @@ class DuckDBProvider(SerialDatabaseProvider):
         """
         # Create a NEW connection for the executor thread
         # This ensures thread safety - only this thread will use this connection
+        self._executor.connect_step = "database open"
         conn = duckdb.connect(
             str(self._connection_manager.db_path),
             read_only=self._connection_manager.is_read_only,
         )
 
         # Load required extensions
+        self._executor.connect_step = "extension setup (INSTALL vss)"
         conn.execute("INSTALL vss")
+        self._executor.connect_step = "extension setup (LOAD vss)"
         conn.execute("LOAD vss")
         conn.execute("SET hnsw_enable_experimental_persistence = true")
 
@@ -492,6 +495,7 @@ class DuckDBProvider(SerialDatabaseProvider):
         """
         # Read-only opens reject all DDL — schema must already exist on disk.
         if self._connection_manager.is_read_only:
+            self._executor.connect_step = "read-only schema check"
             if self._executor_table_exists(conn, state, "embeddings"):
                 logger.warning(
                     "Legacy 'embeddings' table present; read-only mode cannot "
@@ -505,6 +509,7 @@ class DuckDBProvider(SerialDatabaseProvider):
             # _perform_wal_cleanup_in_executor may close `conn` and create a
             # new one (stored in _executor_local.connection) — always re-read
             # from thread-local so subsequent operations use the live connection.
+            self._executor.connect_step = "WAL check"
             with self._wal_cleanup_lock:
                 if not self._wal_cleanup_done:
                     self._perform_wal_cleanup_in_executor(conn)
@@ -516,13 +521,16 @@ class DuckDBProvider(SerialDatabaseProvider):
             self._executor_create_schema(conn, state)
 
             # Create indexes
+            self._executor.connect_step = "index creation"
             self._executor_create_indexes(conn, state)
 
             # Migrate legacy embeddings table if needed
+            self._executor.connect_step = "legacy embeddings migration"
             self._executor_migrate_legacy_embeddings_table(conn, state)
 
             # Vector index switched off: drop any HNSW index an earlier run
             # built, so no experimental-persistence index stays in the file.
+            self._executor.connect_step = "vector index cleanup"
             if not self._hnsw_enabled and self._executor_get_existing_vector_indexes(
                 conn, state
             ):
@@ -1633,13 +1641,19 @@ class DuckDBProvider(SerialDatabaseProvider):
         logger.info("Creating DuckDB schema")
 
         try:
+            self._executor.connect_step = (
+                "schema creation (CREATE TABLE schema_version)"
+            )
             conn.execute(
                 f"CREATE TABLE IF NOT EXISTS schema_version "
                 f"({_SCHEMA_VERSION_TABLE_COLUMNS})"
             )
 
+            self._executor.connect_step = "schema creation (CREATE TABLE files)"
             self._executor_materialize_files_table(conn, state)
+            self._executor.connect_step = "schema creation (CREATE TABLE chunks)"
             self._executor_materialize_chunks_table(conn, state)
+            self._executor.connect_step = "schema creation (embeddings sequence)"
             conn.execute("CREATE SEQUENCE IF NOT EXISTS embeddings_id_seq")
 
             # Reseed embeddings_id_seq to match existing data.  The sequence
@@ -1665,6 +1679,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                         f"SELECT nextval('embeddings_id_seq') FROM range({adv})"
                     )
 
+            self._executor.connect_step = "schema migration"
             self._executor_migrate_schema(conn, state)
 
             embedding_dims: list[int] = []

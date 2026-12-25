@@ -58,7 +58,8 @@ class SerialDatabaseProvider(ABC):
 
         # Create serial executor for all database operations.
         # Timeout comes from DatabaseConfig (JSON/env/CLI); None keeps the
-        # built-in per-operation defaults (30s normal, 660s compaction).
+        # built-in per-operation defaults (30s normal, 120s connect, 660s
+        # compaction).
         execute_timeout = (
             config.execute_timeout_seconds if config is not None else None
         )

@@ -98,9 +98,9 @@ class DatabaseConfig(BaseModel):
             "Timeout for synchronous serial DB executor waits (seconds). "
             "Applies to execute_sync / _execute_in_db_thread_sync only; "
             "async dispatch (execute_async) remains unbounded. "
-            "None = built-in defaults (30s normal, 660s compaction). "
-            "When set, replaces both defaults for every sync operation "
-            "including compaction. "
+            "None = built-in defaults (30s normal, 120s connect, 660s "
+            "compaction). When set, replaces every default for every sync "
+            "operation including connect and compaction. "
             "Env: CHUNKHOUND_DATABASE__EXECUTE_TIMEOUT_SECONDS or legacy "
             "CHUNKHOUND_DB_EXECUTE_TIMEOUT. CLI: --db-execute-timeout."
         ),
@@ -212,9 +212,10 @@ class DatabaseConfig(BaseModel):
             type=float,
             help=(
                 "Timeout for synchronous serial DB executor waits in seconds. "
-                "When unset: 30s normal, 660s compaction. When set: applies "
-                "to every sync operation including compaction (replaces both "
-                "defaults). Does not apply to async executor dispatch."
+                "When unset: 30s normal, 120s connect, 660s compaction. "
+                "When set: applies to every sync operation including connect "
+                "and compaction (replaces every default). Does not apply to "
+                "async executor dispatch."
             ),
         )
 

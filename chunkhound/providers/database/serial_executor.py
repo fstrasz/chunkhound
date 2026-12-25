@@ -32,6 +32,9 @@ class DatabaseRustPipelineInProgressError(DatabaseTemporarilyUnavailableError):
     currently owns write access to the database file."""
 
 
+_DEFAULT_OPERATION_TIMEOUT_SECONDS = 30.0
+# connect opens the file, loads extensions and creates or migrates the schema.
+_CONNECT_OPERATION_TIMEOUT_SECONDS = 120.0
 _COMPACTION_OPERATION_TIMEOUT_SECONDS = 660.0
 
 
@@ -137,9 +140,9 @@ class SerialDatabaseExecutor:
         Args:
             execute_timeout_seconds: Optional timeout for sync
                 ``execute_sync`` waits only (async dispatch is unbounded).
-                When None, uses built-in defaults (30s normal, 660s
-                compaction). When set, applies to every sync operation
-                including compaction.
+                When None, uses built-in defaults (30s normal, 120s
+                connect, 660s compaction). When set, applies to every
+                sync operation including connect and compaction.
         """
         # Create single-threaded executor for all database operations
         # This ensures complete serialization and prevents concurrent access issues
@@ -170,20 +173,25 @@ class SerialDatabaseExecutor:
         self._rust_main_progress: tuple[float, str] | None = None
         self._rust_store_progress: tuple[float, str] | None = None
         self._execute_timeout_seconds = execute_timeout_seconds
+        # Startup step the DB thread is in; read by a timed-out connect caller.
+        self.connect_step: str | None = None
 
     def resolve_timeout(self, operation_name: str) -> float:
         """Resolve the wait timeout for a named ``execute_sync`` operation.
 
         Used only by ``execute_sync`` (async dispatch has no timeout).
         When ``execute_timeout_seconds`` is configured, that value is used for
-        every sync operation (including compaction). Otherwise compaction ops
-        get the extended default and all other ops get 30s.
+        every sync operation (including connect and compaction). Otherwise
+        connect and compaction ops get their own defaults and all other ops
+        get 30s.
         """
         if self._execute_timeout_seconds is not None:
             return self._execute_timeout_seconds
         if operation_name.startswith("compact"):
             return _COMPACTION_OPERATION_TIMEOUT_SECONDS
-        return 30.0
+        if operation_name == "connect":
+            return _CONNECT_OPERATION_TIMEOUT_SECONDS
+        return _DEFAULT_OPERATION_TIMEOUT_SECONDS
 
     def set_compaction_in_progress(self, active: bool) -> None:
         """Publish compaction state to callers before they enqueue work."""
@@ -327,16 +335,20 @@ class SerialDatabaseExecutor:
             return op_func(conn, state, *args, **kwargs)
 
         # Run in executor synchronously with configured timeout
+        if operation_name == "connect":
+            self.connect_step = None
+        started_at = time.monotonic()
         future = self._db_executor.submit(executor_operation)
         timeout_s = self.resolve_timeout(operation_name)
         try:
             result = future.result(timeout=timeout_s)
         except concurrent.futures.TimeoutError:
-            logger.error(
-                f"Database operation '{operation_name}' timed out after "
-                f"{timeout_s} seconds"
-            )
-            raise TimeoutError(f"Operation '{operation_name}' timed out")
+            elapsed_s = time.monotonic() - started_at
+            message = f"Operation '{operation_name}' timed out after {elapsed_s:.1f} s"
+            if operation_name == "connect" and self.connect_step:
+                message += f" during {self.connect_step}"
+            logger.error(message)
+            raise TimeoutError(message)
 
         self._maybe_run_sampled_auto_compaction(provider, operation_name)
         return result
