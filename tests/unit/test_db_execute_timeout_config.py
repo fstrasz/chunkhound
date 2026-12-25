@@ -1,6 +1,9 @@
 """Contract tests for database execute timeout configuration."""
 
 import json
+import re
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -8,6 +11,8 @@ import pytest
 
 from chunkhound.core.config.config import Config
 from chunkhound.core.config.database_config import DatabaseConfig
+from chunkhound.providers.database import serial_executor
+from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.providers.database.serial_executor import (
     _COMPACTION_OPERATION_TIMEOUT_SECONDS,
     SerialDatabaseExecutor,
@@ -280,3 +285,52 @@ class TestProviderWiresExecutorTimeout:
             provider._executor.resolve_timeout("compact_database")
             == _COMPACTION_OPERATION_TIMEOUT_SECONDS
         )
+
+
+def test_slow_connect_outlasts_ordinary_limit_and_timeout_names_step(
+    tmp_path, monkeypatch
+) -> None:
+    """Startup gets its own limit; exceeding it says where and for how long."""
+    assert SerialDatabaseExecutor().resolve_timeout("connect") == 120.0
+
+    create_files_table = DuckDBProvider._executor_materialize_files_table
+    release = threading.Event()
+
+    def make_provider(name: str) -> DuckDBProvider:
+        return DuckDBProvider(tmp_path / name / "chunks.db", base_directory=tmp_path)
+
+    def slow_create(self, conn, state):
+        time.sleep(0.5)
+        create_files_table(self, conn, state)
+
+    def stalled_create(self, conn, state):
+        release.wait(30)
+        create_files_table(self, conn, state)
+
+    (tmp_path / "slow").mkdir()
+    slow = make_provider("slow")
+    with monkeypatch.context() as patch:
+        patch.setattr(serial_executor, "_DEFAULT_OPERATION_TIMEOUT_SECONDS", 0.2)
+        patch.setattr(DuckDBProvider, "_executor_materialize_files_table", slow_create)
+        slow.connect()
+    assert slow.get_stats()["files"] == 0
+    slow.disconnect()
+
+    (tmp_path / "stalled").mkdir()
+    stalled = make_provider("stalled")
+    with monkeypatch.context() as patch:
+        patch.setattr(serial_executor, "_CONNECT_OPERATION_TIMEOUT_SECONDS", 3.0)
+        patch.setattr(
+            DuckDBProvider, "_executor_materialize_files_table", stalled_create
+        )
+        try:
+            with pytest.raises(TimeoutError) as raised:
+                stalled.connect()
+        finally:
+            release.set()
+            stalled.disconnect()
+    assert re.fullmatch(
+        r"Operation 'connect' timed out after \d+\.\d s "
+        r"during schema creation \(CREATE TABLE files\)",
+        str(raised.value),
+    )
