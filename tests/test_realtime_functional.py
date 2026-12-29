@@ -21,7 +21,7 @@ from chunkhound.database_factory import create_services
 from chunkhound.providers.database.duckdb_provider import (
     DuckDBTransactionConflictError,
 )
-from chunkhound.services.realtime.pipeline import PollingSnapshot
+from chunkhound.services.realtime.polling import PollingSnapshot
 from chunkhound.services.realtime.service import RealtimeIndexingService
 from chunkhound.services.realtime.events import SimpleEventHandler
 from chunkhound.services.realtime.startup import WatchdogBootstrap

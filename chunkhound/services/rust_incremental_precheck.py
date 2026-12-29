@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
 
 from loguru import logger
 
@@ -45,17 +44,8 @@ from chunkhound.core.utils.path_utils import (
     get_relative_path_safe,
     path_in_cleanup_scope,
 )
-from chunkhound.interfaces.database_provider import DatabaseProvider
+from chunkhound.interfaces.database_provider import DatabaseProvider, IndexedFile
 from chunkhound.utils.hashing import compute_file_hash
-
-# The same columns and the same mtime expression as the Rust differ's
-# snapshot (src/db/duckdb_backend/read.rs FILE_STATE_SELECT): casting the
-# naive stored TIMESTAMP back through TIMESTAMPTZ reverses the local-time
-# shift applied when it was written.
-_FILE_STATE_SELECT = (
-    "SELECT path, EXTRACT(EPOCH FROM modified_time::TIMESTAMPTZ) AS mtime, "
-    "size, content_hash FROM files"
-)
 
 
 @dataclass(frozen=True)
@@ -80,14 +70,14 @@ class RustIncrementalWork:
 
 
 def classify_files(
-    rows: list[dict[str, Any]],
+    rows: list[IndexedFile],
     files: list[Path],
     project_root: Path,
     mtime_epsilon: float,
     cleanup_scope: str | None,
 ) -> RustIncrementalWork:
     """Classify discovered files against the DB's file rows, as the Rust differ does."""
-    db_state = {str(r["path"]): r for r in rows if r.get("path")}
+    db_state = {row.path: row for row in rows}
     changed: list[Path] = []
     seen: set[str] = set()
     skipped_by_hash = 0
@@ -101,7 +91,7 @@ def classify_files(
             continue
         seen.add(rel)
         row = db_state.get(rel)
-        if row is None or row.get("mtime") is None:
+        if row is None or row.mtime is None:
             changed.append(path)
             continue
         try:
@@ -109,8 +99,8 @@ def classify_files(
         except OSError:
             changed.append(path)
             continue
-        if abs(st.st_mtime - float(row["mtime"])) > mtime_epsilon:
-            stored_hash = row.get("content_hash")
+        if not row.mtime_matches(st.st_mtime, mtime_epsilon):
+            stored_hash = row.content_hash
             try:
                 same_bytes = (
                     bool(stored_hash) and compute_file_hash(path) == stored_hash
@@ -124,7 +114,7 @@ def classify_files(
                 refresh.append((rel, st.st_mtime, str(stored_hash)))
             else:
                 changed.append(path)
-        elif row.get("size") is not None and int(row["size"]) != st.st_size:
+        elif row.size is not None and row.size != st.st_size:
             changed.append(path)
     removed = sorted(
         p
@@ -156,7 +146,7 @@ async def find_rust_incremental_work(
     """
 
     def _run() -> RustIncrementalWork:
-        rows = db.execute_query(_FILE_STATE_SELECT, [])
+        rows = db.get_indexed_files()
         work = classify_files(
             rows, files, project_root, mtime_epsilon, cleanup_scope=cleanup_scope
         )

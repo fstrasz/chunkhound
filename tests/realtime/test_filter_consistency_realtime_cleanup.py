@@ -31,6 +31,7 @@ from chunkhound.providers.database.duckdb_provider import (
 from chunkhound.services.indexing_coordinator import IndexingCoordinator
 from chunkhound.services.realtime import events as events_module
 from chunkhound.services.realtime import pipeline as pipeline_module
+from chunkhound.services.realtime import polling as polling_module
 from chunkhound.services.realtime.adapters import WatchmanRealtimeAdapter
 from chunkhound.services.realtime.events import SimpleEventHandler
 from chunkhound.services.realtime.service import RealtimeIndexingService
@@ -1068,9 +1069,9 @@ async def test_unreadable_and_truncated_poll_warnings_do_not_hide_each_other(
     seen: list[tuple[str | None, str | None]] = []
     done = asyncio.Event()
 
-    def snapshot(*_args: object) -> pipeline_module.PollingSnapshot:
+    def snapshot(*_args: object) -> polling_module.PollingSnapshot:
         truncated, unreadable = passes[min(polls, len(passes) - 1)]
-        return pipeline_module.PollingSnapshot({}, 0, truncated, unreadable)
+        return polling_module.PollingSnapshot({}, 0, truncated, unreadable)
 
     async def next_poll(_delay: float) -> None:
         nonlocal polls
@@ -1114,9 +1115,9 @@ async def test_truncated_polls_remove_deleted_files_and_requeue_nothing(
     stays, even if polling would reject the file: the scan indexes tracked files
     that match .gitignore. When the walk is complete again, a file that is not
     indexed is queued, however old it is. An unchanged indexed file is not."""
-    monkeypatch.setattr(pipeline_module, "_POLLING_FILE_LIMIT", 10)
+    monkeypatch.setattr(polling_module, "_POLLING_FILE_LIMIT", 10)
     # Small enough that one round takes several polls.
-    monkeypatch.setattr(pipeline_module, "_POLLING_RECHECK_LIMIT", 2)
+    monkeypatch.setattr(polling_module, "_POLLING_RECHECK_LIMIT", 2)
     root = tmp_path / "repo"
     package = root / "package"
     package.mkdir(parents=True)
@@ -1194,8 +1195,8 @@ async def test_truncated_polls_do_not_remember_every_renamed_file(
 ) -> None:
     """Renaming a folder between polls makes every name new, but the tree does
     not grow, so what polling remembers must not grow either."""
-    monkeypatch.setattr(pipeline_module, "_POLLING_FILE_LIMIT", 10)
-    monkeypatch.setattr(pipeline_module, "_POLLING_RECHECK_LIMIT", 2)
+    monkeypatch.setattr(polling_module, "_POLLING_FILE_LIMIT", 10)
+    monkeypatch.setattr(polling_module, "_POLLING_RECHECK_LIMIT", 2)
     root = tmp_path / "repo"
     folder = root / "name0"
     folder.mkdir(parents=True)

@@ -2,9 +2,23 @@
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from chunkhound.core.models import Chunk, Embedding, File
+
+
+class IndexedFile(NamedTuple):
+    """A file's index row: its path and the fingerprint stored for it."""
+
+    path: str
+    # Seconds since the epoch, as ``st_mtime``.
+    mtime: float | None
+    size: int | None
+    content_hash: str | None
+
+    def mtime_matches(self, mtime: float, tolerance: float) -> bool:
+        """Return whether the stored mtime is known and equals ``mtime``."""
+        return self.mtime is not None and abs(self.mtime - mtime) <= tolerance
 
 
 class ScopeAggregationProvider(Protocol):
@@ -449,6 +463,21 @@ class DatabaseProvider(Protocol):
 
         Returns:
             Dict mapping chunk_id to cosine similarity score (0.0 for missing embeddings).
+        """
+        ...
+
+    def get_indexed_files(
+        self,
+        paths: list[str] | None = None,
+        *,
+        after: str = "",
+        limit: int | None = None,
+    ) -> list[IndexedFile]:
+        """Return indexed files with their stored fingerprints, in path order.
+
+        One query for the whole batch: the rows of ``paths``, or every row if
+        it is None. To read a page at a time, set ``limit`` and pass the last
+        path of a page as ``after`` for the next one.
         """
         ...
 

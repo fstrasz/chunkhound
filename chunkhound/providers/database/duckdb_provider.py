@@ -32,6 +32,7 @@ from chunkhound.core.utils import normalize_path_for_lookup
 
 # Import existing components that will be used by the provider
 from chunkhound.embeddings import EmbeddingManager
+from chunkhound.interfaces.database_provider import IndexedFile
 from chunkhound.providers.database.duckdb.chunk_repository import DuckDBChunkRepository
 from chunkhound.providers.database.duckdb.connection_manager import (
     DuckDBConnectionManager,
@@ -4781,6 +4782,32 @@ class DuckDBProvider(SerialDatabaseProvider):
             list[dict[str, Any]],
             self._execute_in_db_thread_sync("execute_query", query, params),
         )
+
+    def get_indexed_files(
+        self,
+        paths: list[str] | None = None,
+        *,
+        after: str = "",
+        limit: int | None = None,
+    ) -> list[IndexedFile]:
+        """Return indexed files with their fingerprints (see the interface)."""
+        # The same mtime expression as the Rust differ's snapshot
+        # (src/db/duckdb_backend/read.rs FILE_STATE_SELECT): casting the naive
+        # stored TIMESTAMP back through TIMESTAMPTZ reverses the local-time
+        # shift applied when it was written.
+        query = (
+            "SELECT path, EXTRACT(EPOCH FROM modified_time::TIMESTAMPTZ) AS mtime, "
+            "size, content_hash FROM files WHERE path > ?"
+        )
+        params: list[Any] = [after]
+        if paths is not None:
+            query += " AND path IN (SELECT unnest(?::VARCHAR[]))"
+            params.append(paths)
+        query += " ORDER BY path"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        return [IndexedFile(**row) for row in self.execute_query(query, params)]
 
     def list_file_paths_under_directory(self, directory_prefix: str) -> list[str]:
         escaped_prefix = escape_like_pattern(directory_prefix)
