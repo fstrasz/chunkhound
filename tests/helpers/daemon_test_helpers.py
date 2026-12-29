@@ -125,13 +125,26 @@ async def wait_for_daemon_shutdown(
     return False
 
 
+def _daemon_process_exists(project_dir: Path) -> bool:
+    """Return whether a daemon process for ``project_dir`` exists."""
+    root = str(project_dir.resolve())
+    for proc in psutil.process_iter(["cmdline"]):
+        cmdline = proc.info["cmdline"] or []
+        if "_daemon" in cmdline and root in cmdline:
+            return True
+    return False
+
+
 async def wait_for_daemon_full_cleanup(
     project_dir: Path,
     *,
     runtime_dir: Path | None = None,
     timeout: float = 5.0,
 ) -> bool:
-    """Poll until lock, socket, and registry cleanup are all complete."""
+    """Poll until lock, socket, and registry are gone and the daemon has exited.
+
+    The process outlives its published files by up to a few seconds.
+    """
     with runtime_dir_env(runtime_dir):
         discovery = DaemonDiscovery(project_dir)
         lock_path = discovery.get_lock_path()
@@ -143,7 +156,12 @@ async def wait_for_daemon_full_cleanup(
         lock_gone = not lock_path.exists()
         socket_gone = socket_path.startswith("tcp:") or not os.path.exists(socket_path)
         registry_gone = not registry_entry_path.exists()
-        if lock_gone and socket_gone and registry_gone:
+        if (
+            lock_gone
+            and socket_gone
+            and registry_gone
+            and not _daemon_process_exists(project_dir)
+        ):
             return True
         await asyncio.sleep(0.1)
     return False
