@@ -285,29 +285,29 @@ def _cleanup_project_dir(
 
     with runtime_dir_env(runtime_dir):
         discovery = DaemonDiscovery(project_dir)
-    lock = discovery.read_lock()
-    if lock:
-        pid = lock.get("pid")
-        if isinstance(pid, int):
-            try:
-                proc = psutil.Process(pid)
-                proc.terminate()
+        lock = discovery.read_lock()
+        if lock:
+            pid = lock.get("pid")
+            if isinstance(pid, int):
                 try:
-                    proc.wait(timeout=5.0)
-                except psutil.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
+                    proc = psutil.Process(pid)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+                except Exception:
+                    pass
+            discovery.remove_lock()
+        socket_path = discovery.get_socket_path()
+        if not socket_path.startswith("tcp:"):
+            try:
+                os.unlink(socket_path)
             except Exception:
                 pass
-        discovery.remove_lock()
-    socket_path = discovery.get_socket_path()
-    if not socket_path.startswith("tcp:"):
-        try:
-            os.unlink(socket_path)
-        except Exception:
-            pass
 
 
 async def _wait_for_registry_entry(
@@ -675,8 +675,15 @@ async def test_daemon_sibling_roots_allowed(tmp_path: Path) -> None:
             ],
             return_exceptions=True,
         )
+        stopped = [
+            await wait_for_daemon_full_cleanup(
+                root, runtime_dir=runtime_dir, timeout=30.0
+            )
+            for root in (root_a, root_b)
+        ]
         _cleanup_project_dir(root_a, runtime_dir=runtime_dir)
         _cleanup_project_dir(root_b, runtime_dir=runtime_dir)
+    assert all(stopped), "Daemon did not shut down in time"
 
 
 @pytest.mark.asyncio
@@ -712,8 +719,15 @@ async def test_daemon_parent_then_child_blocks(tmp_path: Path) -> None:
     finally:
         if proc is not None and client is not None:
             await _teardown_proxy(proc, client)
+        stopped = [
+            await wait_for_daemon_full_cleanup(
+                root, runtime_dir=runtime_dir, timeout=30.0
+            )
+            for root in (child, parent)
+        ]
         _cleanup_project_dir(child, runtime_dir=runtime_dir)
         _cleanup_project_dir(parent, runtime_dir=runtime_dir)
+    assert all(stopped), "Daemon did not shut down in time"
 
 
 @pytest.mark.asyncio
@@ -747,8 +761,15 @@ async def test_daemon_child_then_parent_blocks(tmp_path: Path) -> None:
     finally:
         if proc is not None and client is not None:
             await _teardown_proxy(proc, client)
+        stopped = [
+            await wait_for_daemon_full_cleanup(
+                root, runtime_dir=runtime_dir, timeout=30.0
+            )
+            for root in (child, parent)
+        ]
         _cleanup_project_dir(child, runtime_dir=runtime_dir)
         _cleanup_project_dir(parent, runtime_dir=runtime_dir)
+    assert all(stopped), "Daemon did not shut down in time"
 
 
 @pytest.mark.asyncio
@@ -817,8 +838,15 @@ async def test_daemon_concurrent_parent_child_first_start_allows_only_one(
             ],
             return_exceptions=True,
         )
+        stopped = [
+            await wait_for_daemon_full_cleanup(
+                root, runtime_dir=runtime_dir, timeout=30.0
+            )
+            for root in (child, parent)
+        ]
         _cleanup_project_dir(child, runtime_dir=runtime_dir)
         _cleanup_project_dir(parent, runtime_dir=runtime_dir)
+    assert all(stopped), "Daemon did not shut down in time"
 
 
 @pytest.mark.asyncio
@@ -859,7 +887,11 @@ async def test_daemon_symlink_path_reuses_canonical_root(tmp_path: Path) -> None
             ],
             return_exceptions=True,
         )
+        stopped = await wait_for_daemon_full_cleanup(
+            project_dir, runtime_dir=runtime_dir, timeout=30.0
+        )
         _cleanup_project_dir(project_dir, runtime_dir=runtime_dir)
+    assert stopped, "Daemon did not shut down in time"
 
 
 @pytest.mark.asyncio
