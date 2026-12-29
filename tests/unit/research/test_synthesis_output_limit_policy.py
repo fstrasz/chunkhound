@@ -142,8 +142,8 @@ async def test_synthesis_stages_route_allowance_without_changing_prompt_guidance
         assert all(allowance is PROVIDER_MANAGED_OUTPUT for allowance in allowances)
 
     systems = [call["system"] for call in provider.calls]
-    assert build_output_guidance(15_000) in systems[0]
-    assert build_output_guidance(5_000) in systems[1]
-    assert build_output_guidance(7_500) in systems[2]
-    assert build_output_guidance(7_500) in systems[3]
-    assert build_output_guidance(15_000) in systems[4]
+    assert build_output_guidance(3_000) in systems[0]
+    assert build_output_guidance(1_500) in systems[1]
+    assert build_output_guidance(1_500) in systems[2]
+    assert build_output_guidance(1_500) in systems[3]
+    assert build_output_guidance(3_000) in systems[4]

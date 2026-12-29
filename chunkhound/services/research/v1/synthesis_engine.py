@@ -35,6 +35,7 @@ from chunkhound.services.research.shared.evidence_ledger import (
 )
 from chunkhound.services.research.shared.file_reader import BudgetedSourceExcerpt
 from chunkhound.services.research.shared.models import (
+    _CITATION_PATTERN,
     SINGLE_PASS_TIMEOUT_SECONDS,
     TARGET_OUTPUT_TOKENS,
     ResearchContext,
@@ -137,6 +138,28 @@ class SynthesisEngine:
 
         return chunks, files, selection_info
 
+    def _build_cited_sources_footer(
+        self,
+        answer: str,
+        chunks: list[dict[str, Any]],
+        files: dict[str, str],
+        file_reference_map: dict[str, int],
+    ) -> str:
+        """List the files the answer cites, or every file if it cites none."""
+        cited = {int(ref[1:-1]) for ref in _CITATION_PATTERN.findall(answer)}
+        cited_files = {
+            path: content
+            for path, content in files.items()
+            if file_reference_map.get(path) in cited
+        } or files
+        manager = self._parent._citation_manager
+        footer: str = manager.build_sources_footer(
+            manager.filter_chunks_to_files(chunks, cited_files),
+            cited_files,
+            file_reference_map,
+        )
+        return footer
+
     async def _single_pass_synthesis(
         self,
         chunks: list[dict[str, Any]],
@@ -155,7 +178,7 @@ class SynthesisEngine:
             - The max_output_tokens limit applies only to the LLM-generated content
             - A sources footer is appended AFTER synthesis (outside the token budget)
             - Total output = LLM content + sources footer (~100-500 tokens)
-            - Footer size scales with number of files/chunks analyzed
+            - Footer size scales with number of files cited
 
         Args:
             chunks: All chunks from BFS traversal (will be filtered to match budgeted files)
@@ -269,7 +292,7 @@ class SynthesisEngine:
         if facts_context:
             facts_section = f"\n\n{facts_context}"
 
-        # Build output guidance using shared utility (targets ~15k for concise output)
+        # Build output guidance using shared utility
         output_guidance = build_output_guidance(TARGET_OUTPUT_TOKENS)
 
         # Build comprehensive synthesis prompt
@@ -324,8 +347,8 @@ class SynthesisEngine:
 
         # Append sources footer with file and chunk information
         try:
-            footer = self._parent._citation_manager.build_sources_footer(
-                budgeted_chunks, files, file_reference_map
+            footer = self._build_cited_sources_footer(
+                answer, budgeted_chunks, files, file_reference_map
             )
             if footer:
                 answer = f"{answer}\n\n{footer}"
@@ -461,7 +484,8 @@ Focus on:
 
 {prompts.CITATION_REQUIREMENTS}
 
-Be thorough but concise - your analysis will be combined with other clusters.
+Be concise - your analysis will be combined with other clusters into a short report.
+State which parts of the query these sources do not answer.
 {build_output_guidance(cluster_target)}"""
 
         map_hint = prompts.build_follow_up_hint(context.previous_query)
@@ -474,7 +498,7 @@ Analyze the following sources and provide insights relevant to the query above:
 
 {source_context}
 
-Provide a comprehensive analysis focusing on the query."""
+Report only what helps answer the query."""
 
         request_output_allowance = _synthesis_output_allowance(
             llm, cluster_output_tokens
@@ -536,7 +560,7 @@ Provide a comprehensive analysis focusing on the query."""
 
         Token Budget Strategy:
             - Input: Variable (no cap) - whatever the clusters produced
-            - Output: Fixed 30k tokens - sufficient for comprehensive final answer
+            - Output: prompt targets TARGET_OUTPUT_TOKENS; request cap per output policy
             - The LLM is told both values to help it prioritize content
 
         Args:
@@ -636,9 +660,11 @@ Your task:
    - Citation numbers have already been remapped to global references
    - Do NOT generate new citations (you don't have access to code)
    - DO preserve existing [N] citations when combining insights
-   - Maintain citation density throughout the integrated answer
+   - Keep each `path:start-end` location with its citation
 
-{build_output_guidance(TARGET_OUTPUT_TOKENS)}"""
+{build_output_guidance(TARGET_OUTPUT_TOKENS)}
+
+{prompts.REPORT_FORMAT}"""
 
         follow_up_section = prompts.build_follow_up_section(context.previous_query)
 
@@ -647,13 +673,12 @@ Your task:
 {reference_table}
 
 You have been provided with analyses of different code clusters.
-Synthesize these into a comprehensive, well-organized answer to the query.
+Combine these into one answer to the query, following the format specification.
 
 NOTE: All citation numbers [N] in the cluster analyses have been remapped to match the global Source References table above. Simply preserve these citations as you integrate the analyses.
 
 {combined_summaries}
-
-Provide a complete, integrated analysis that addresses the original query."""
+"""
 
         request_output_allowance = _synthesis_output_allowance(llm, max_output_tokens)
         logger.debug(
@@ -700,8 +725,8 @@ Provide a complete, integrated analysis that addresses the original query."""
 
         # Append sources footer (aggregate all sources from all clusters)
         try:
-            footer = self._parent._citation_manager.build_sources_footer(
-                budgeted_chunks, all_files, file_reference_map
+            footer = self._build_cited_sources_footer(
+                answer, budgeted_chunks, all_files, file_reference_map
             )
             if footer:
                 answer = f"{answer}\n\n{footer}"

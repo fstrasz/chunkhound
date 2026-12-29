@@ -85,4 +85,4 @@ async def test_map_synthesis_uses_output_budget_for_cluster_allocation(
     assert len(fake_provider.calls) == 1
     call = fake_provider.calls[0]
     assert call["max_completion_tokens"] == 6000
-    assert "Target output: ~6,000 tokens" in call["system"]
+    assert "Target output: ~1,500 tokens" in call["system"]

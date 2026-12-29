@@ -14,6 +14,7 @@ from .question_synthesis import SYSTEM_MESSAGE as QUESTION_SYNTHESIS_SYSTEM
 from .question_synthesis import USER_TEMPLATE as QUESTION_SYNTHESIS_USER
 from .synthesis import (
     CITATION_REQUIREMENTS,
+    REPORT_FORMAT,
     build_follow_up_hint,
     build_follow_up_section,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "SYNTHESIS_SYSTEM_BUILDER",
     "SYNTHESIS_USER",
     "CITATION_REQUIREMENTS",
+    "REPORT_FORMAT",
     "build_follow_up_section",
     "build_follow_up_hint",
     "WEBSEARCH_EXPANSION_SYSTEM",

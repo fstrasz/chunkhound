@@ -745,7 +745,7 @@ To roll back exactly to the legacy behavior, set `llm.output_limits_enabled: tru
 }
 ```
 
-Legacy mode preserves a `30000`-token numeric request for single-pass and reduce synthesis. Each map request uses `max(5000, int(30000 * cluster_tokens / total_input_tokens))`; when total input tokens are zero, every map uses `30000`. Provider-managed mode changes only the request's transport allowance. Prompt guidance remains separate: `15000` for single-pass and reduce synthesis, and `min(legacy_map_allowance, 7500)` for each map.
+Legacy mode preserves a `30000`-token numeric request for single-pass and reduce synthesis. Each map request uses `max(5000, int(30000 * cluster_tokens / total_input_tokens))`; when total input tokens are zero, every map uses `30000`. Provider-managed mode changes only the request's transport allowance. Prompt guidance remains separate: `3000` for single-pass and reduce synthesis, whose prompt also limits the report to 1,000 words, and `1500` for each map.
 
 Operational caveats:
 
