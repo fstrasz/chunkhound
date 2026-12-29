@@ -62,6 +62,37 @@ def _format_output_allowance(allowance: int | OutputLimitIntent) -> str:
     return allowance.value
 
 
+def _build_source_context(chunks: list[dict[str, Any]], files: dict[str, str]) -> str:
+    """Build the source text a synthesis prompt carries for these files."""
+    chunks_by_file: dict[str, list[dict[str, Any]]] = {}
+    for chunk in chunks:
+        chunks_by_file.setdefault(chunk.get("file_path", "unknown"), []).append(chunk)
+
+    source_sections = []
+    for file_path, content in files.items():
+        # Web excerpts already encode the evidence budget; rebuilding from
+        # matching chunks would reintroduce deliberately excluded content.
+        if isinstance(content, BudgetedSourceExcerpt) or (
+            file_path not in chunks_by_file
+        ):
+            file_content: str = content
+        else:
+            # Ordinary code research keeps its individual chunk line markers.
+            file_content = "\n\n".join(
+                f"# Lines {chunk.get('start_line', '?')}-{chunk.get('end_line', '?')}\n"
+                f"{chunk.get('content', '')}"
+                for chunk in sorted(
+                    chunks_by_file[file_path], key=lambda c: c.get("start_line", 0)
+                )
+            )
+
+        source_sections.append(
+            f"### {file_path}\n{'=' * 80}\n{file_content}\n{'=' * 80}"
+        )
+
+    return "\n\n".join(source_sections)
+
+
 class SynthesisEngine:
     """Engine for synthesizing research results into comprehensive answers.
 
@@ -128,12 +159,16 @@ class SynthesisEngine:
         selection_info = {
             "files_selected": len(files),
             "total_tokens": total_tokens,
+            "source_tokens": llm.estimate_tokens(
+                _build_source_context(chunks, files)
+            ),
             "chunks_count": len(chunks),
         }
 
         logger.info(
             f"Synthesis input: {len(files)} files, {len(chunks)} chunks, "
-            f"{total_tokens:,} tokens"
+            f"{total_tokens:,} full-file tokens, "
+            f"{selection_info['source_tokens']:,} tokens sent to synthesis"
         )
 
         return chunks, files, selection_info
@@ -223,54 +258,7 @@ class SynthesisEngine:
                 f"Check aggregation and budget management logs."
             )
 
-        # Build source context sections
-        source_sections = []
-
-        # Group chunks by file for better presentation
-        chunks_by_file: dict[str, list[dict[str, Any]]] = {}
-        for chunk in budgeted_chunks:
-            file_path = chunk.get("file_path", "unknown")
-            if file_path not in chunks_by_file:
-                chunks_by_file[file_path] = []
-            chunks_by_file[file_path].append(chunk)
-
-        # Build sections from files (already budgeted)
-        for file_path, content in files.items():
-            file_content: str
-            # Web excerpts already encode the evidence budget; rebuilding from
-            # matching chunks would reintroduce deliberately excluded content.
-            if isinstance(content, BudgetedSourceExcerpt):
-                file_content = content
-            # Ordinary code research keeps its individual chunk line markers.
-            elif file_path in chunks_by_file:
-                file_chunks = chunks_by_file[file_path]
-                # Sort chunks by start_line for logical ordering
-                sorted_chunks = sorted(
-                    file_chunks, key=lambda c: c.get("start_line", 0)
-                )
-
-                # Build content with line markers for each chunk
-                chunk_sections = []
-                for chunk in sorted_chunks:
-                    start_line = chunk.get("start_line", "?")
-                    end_line = chunk.get("end_line", "?")
-                    chunk_code = chunk.get("content", "")
-
-                    # Add line marker before chunk code
-                    chunk_sections.append(
-                        f"# Lines {start_line}-{end_line}\n{chunk_code}"
-                    )
-
-                file_content = "\n\n".join(chunk_sections)
-            else:
-                # No chunks for this file, use full content from budget
-                file_content = content
-
-            source_sections.append(
-                f"### {file_path}\n{'=' * 80}\n{file_content}\n{'=' * 80}"
-            )
-
-        source_context = "\n\n".join(source_sections)
+        source_context = _build_source_context(budgeted_chunks, files)
 
         # Build file reference map for numbered citations
         file_reference_map = self._parent._citation_manager.build_file_reference_map(
@@ -405,41 +393,9 @@ class SynthesisEngine:
 
         llm = self._llm_manager.get_synthesis_provider()
 
-        # Build source context for this cluster (same logic as single-pass)
-        source_sections = []
-        chunks_by_file: dict[str, list[dict[str, Any]]] = {}
-        for chunk in cluster_chunks:
-            file_path = chunk.get("file_path", "unknown")
-            if file_path not in chunks_by_file:
-                chunks_by_file[file_path] = []
-            chunks_by_file[file_path].append(chunk)
-
-        for file_path, content in cluster.files_content.items():
-            file_content: str
-            if isinstance(content, BudgetedSourceExcerpt):
-                file_content = content
-            elif file_path in chunks_by_file:
-                file_chunks = chunks_by_file[file_path]
-                sorted_chunks = sorted(
-                    file_chunks, key=lambda c: c.get("start_line", 0)
-                )
-                chunk_sections = []
-                for chunk in sorted_chunks:
-                    start_line = chunk.get("start_line", "?")
-                    end_line = chunk.get("end_line", "?")
-                    chunk_code = chunk.get("content", "")
-                    chunk_sections.append(
-                        f"# Lines {start_line}-{end_line}\n{chunk_code}"
-                    )
-                file_content = "\n\n".join(chunk_sections)
-            else:
-                file_content = content
-
-            source_sections.append(
-                f"### {file_path}\n{'=' * 80}\n{file_content}\n{'=' * 80}"
-            )
-
-        source_context = "\n\n".join(source_sections)
+        source_context = _build_source_context(
+            cluster_chunks, cluster.files_content
+        )
 
         # Build file reference map for numbered citations (cluster-specific)
         cluster_files = cluster.files_content

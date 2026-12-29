@@ -60,6 +60,7 @@ from chunkhound.services.research.shared.import_resolution_helper import (
 )
 from chunkhound.services.research.shared.models import (
     IMPORT_DEFAULT_SCORE,
+    SEARCH_CONCURRENCY,
     ResearchContext,
 )
 from chunkhound.services.research.shared.progress_mixin import ProgressEmitterMixin
@@ -255,7 +256,7 @@ class GapDetectionService(ProgressEmitterMixin):
 
         # Step 2.7: Fill gaps in parallel (INDEPENDENT - no shared mutable state)
         t = perf_counter()
-        gap_results = await self._fill_gaps_serial(
+        gap_results = await self._fill_gaps(
             root_query, selected_gaps, phase1_threshold, path_filter
         )
         gaps_filled = len([r for r in gap_results if r])
@@ -859,18 +860,14 @@ Output a single unified query that captures the essential information need."""
         # We want to include the elbow point itself
         return elbow_idx + 1
 
-    async def _fill_gaps_serial(
+    async def _fill_gaps(
         self,
         root_query: str,
         selected_gaps: list[UnifiedGap],
         phase1_threshold: float,
         path_filter: str | None,
     ) -> list[list[dict]]:
-        """Step 2.7: Fill gaps serially using unified search.
-
-        Serial execution avoids DuckDB thread contention: concurrent gap fills
-        all queue on the single DB executor thread, causing each search's Step 5
-        timer to balloon to N × per-search DB time instead of 1×.
+        """Step 2.7: Fill gaps using unified search, SEARCH_CONCURRENCY at a time.
 
         Args:
             root_query: Original research query
@@ -881,23 +878,23 @@ Output a single unified query that captures the essential information need."""
         Returns:
             List of gap result lists (one per gap)
         """
-        gap_results: list[list[dict]] = []
-        for gap in selected_gaps:
-            try:
-                result = await self._fill_single_gap(
-                    root_query, gap, phase1_threshold, path_filter
-                )
-                gap_results.append(result)
-                logger.debug(
-                    f"Gap fill complete: '{gap.query[:60]}...' → {len(result)} chunks"
-                )
-            except Exception as exc:
-                logger.warning(
-                    f"Gap fill failed for '{gap.query[:60]}...': {exc}"
-                )
-                gap_results.append([])
+        semaphore = asyncio.Semaphore(SEARCH_CONCURRENCY)
 
-        return gap_results
+        async def fill(gap: UnifiedGap) -> list[dict]:
+            async with semaphore:
+                try:
+                    result = await self._fill_single_gap(
+                        root_query, gap, phase1_threshold, path_filter
+                    )
+                except Exception as exc:
+                    logger.warning(f"Gap fill failed for '{gap.query[:60]}...': {exc}")
+                    return []
+            logger.debug(
+                f"Gap fill complete: '{gap.query[:60]}...' → {len(result)} chunks"
+            )
+            return result
+
+        return await asyncio.gather(*(fill(gap) for gap in selected_gaps))
 
     async def _fill_single_gap(
         self,

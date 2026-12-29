@@ -73,6 +73,7 @@ def mock_llm_provider():
     """Mock LLM provider for testing extractor."""
     provider = MagicMock()
     provider.complete = AsyncMock()
+    provider.get_synthesis_concurrency.return_value = 5
     return provider
 
 

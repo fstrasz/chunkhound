@@ -53,6 +53,7 @@ from chunkhound.services.research.shared.import_resolution_helper import (
 )
 from chunkhound.services.research.shared.models import (
     IMPORT_DEFAULT_SCORE,
+    SEARCH_CONCURRENCY,
     ResearchContext,
 )
 from chunkhound.services.research.shared.progress_mixin import ProgressEmitterMixin
@@ -535,7 +536,7 @@ Output JSON with queries array."""
         phase1_threshold: float,
         path_filter: str | None,
     ) -> list[list[dict]]:
-        """Execute all exploration queries in parallel.
+        """Execute all exploration queries, SEARCH_CONCURRENCY at a time.
 
         Args:
             root_query: Original research query
@@ -547,8 +548,8 @@ Output JSON with queries array."""
             List of result lists (one per query)
         """
 
-        # Accumulate ALL chunk IDs found by previous iterations (both above and below
-        # threshold) so that later iterations skip them during regex pagination,
+        # Accumulate ALL chunk IDs found by finished queries (both above and below
+        # threshold) so that later queries skip them during regex pagination,
         # triggering the consecutive-dry-pages early exit sooner.
         # Semantic search is unaffected — the same chunk can still be surfaced by
         # HNSW in a different query context.
@@ -605,20 +606,23 @@ Output JSON with queries array."""
             )
             return filtered
 
-        # Run serially: concurrent unified_search calls all queue on the single DB
-        # executor thread, causing each call's Step 5 timer to balloon to N × per-search
-        # DB time instead of 1×.
-        query_results: list[list[dict]] = []
-        for file_path, queries in exploration_queries.items():
-            for query in queries:
+        semaphore = asyncio.Semaphore(SEARCH_CONCURRENCY)
+
+        async def run_query(query: str, source_file: str) -> list[dict]:
+            async with semaphore:
                 try:
-                    result = await execute_single_query(query, file_path, global_seen)
-                    query_results.append(result)
+                    return await execute_single_query(query, source_file, global_seen)
                 except Exception as exc:
                     logger.warning(f"Exploration query execution failed: {exc}")
-                    query_results.append([])
+                    return []
 
-        return query_results
+        return await asyncio.gather(
+            *(
+                run_query(query, file_path)
+                for file_path, queries in exploration_queries.items()
+                for query in queries
+            )
+        )
 
     def _global_dedup(self, query_results: list[list[dict]]) -> list[dict]:
         """Global deduplication across all exploration results.

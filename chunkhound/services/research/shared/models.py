@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from chunkhound.core.utils.token_utils import LLM_CHARS_PER_TOKEN
+
 if TYPE_CHECKING:
     pass
 
@@ -101,6 +103,21 @@ SINGLE_PASS_MAX_TOKENS = (
 )
 OUTPUT_TOKENS_WITH_REASONING = 30_000  # Fixed output budget for reasoning models (18k output + 12k reasoning buffer)
 SINGLE_PASS_OVERHEAD_TOKENS = 5_000  # Prompt template and overhead
+# Largest source text one synthesis call takes, in estimate_tokens() units.
+# The estimator assumes 4 characters per token; code prompts measured 2.3-3.2 on
+# Claude Sonnet 5.5, so scale the real-token budget down. 69,000 estimated tokens
+# are about 115,000 real ones, which with a 64,000-token output cap stays under
+# 200,000.
+MEASURED_CHARS_PER_TOKEN = 2.4
+SINGLE_PASS_MAX_SOURCE_TOKENS = int(
+    (
+        SINGLE_PASS_MAX_TOKENS
+        - OUTPUT_TOKENS_WITH_REASONING
+        - SINGLE_PASS_OVERHEAD_TOKENS
+    )
+    * MEASURED_CHARS_PER_TOKEN
+    / LLM_CHARS_PER_TOKEN
+)
 SINGLE_PASS_TIMEOUT_SECONDS = 600  # 10 minutes timeout for large synthesis calls
 # Available for code/chunks: Scales dynamically with repo size (30k-150k input tokens)
 
@@ -119,6 +136,12 @@ TARGET_OUTPUT_TOKENS = 3_000  # ~700-word report plus its citations
 
 # Output control
 REQUIRE_CITATIONS = True  # Validate file:line format
+
+# Depth queries and gap fills in flight at once. Database calls still queue on the
+# single DuckDB executor thread; only the embedding and rerank waits overlap. Each
+# search has a wall-clock limit that includes its wait for that thread, so a higher
+# value cuts expansion rounds.
+SEARCH_CONCURRENCY = 2
 
 # Map-reduce synthesis constants
 MAX_TOKENS_PER_CLUSTER = 30_000  # Token budget per cluster for parallel synthesis

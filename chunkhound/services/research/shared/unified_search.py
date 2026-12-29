@@ -425,25 +425,23 @@ class UnifiedSearch:
                         "queries"
                     )
 
-                    all_scores: list[dict[int, float]] = []
                     t_rerank_total = perf_counter()
-                    for i, rerank_query in enumerate(rerank_queries):
-                        t_rerank = perf_counter()
-                        rerank_results = await embedding_provider.rerank(
-                            query=rerank_query,
-                            documents=documents,
+                    rerank_batches = await asyncio.gather(
+                        *(
+                            embedding_provider.rerank(
+                                query=rerank_query, documents=documents
+                            )
+                            for rerank_query in rerank_queries
                         )
-                        logger.debug(
-                            f"Step 7 rerank [{i+1}/{len(rerank_queries)}]: "
-                            f"{perf_counter() - t_rerank:.3f}s "
-                            f"({len(documents)} docs)"
-                        )
-
-                        query_scores = {}
-                        for rerank_result in rerank_results:
-                            if 0 <= rerank_result.index < len(combined_pool):
-                                query_scores[rerank_result.index] = rerank_result.score
-                        all_scores.append(query_scores)
+                    )
+                    all_scores: list[dict[int, float]] = [
+                        {
+                            rerank_result.index: rerank_result.score
+                            for rerank_result in rerank_results
+                            if 0 <= rerank_result.index < len(combined_pool)
+                        }
+                        for rerank_results in rerank_batches
+                    ]
 
                     for idx in range(len(combined_pool)):
                         per_query_scores = [
@@ -458,7 +456,7 @@ class UnifiedSearch:
 
                     logger.debug(
                         f"Step 7 rerank total: {perf_counter() - t_rerank_total:.3f}s "
-                        f"({len(rerank_queries)} queries)"
+                        f"({len(rerank_queries)} queries, {len(documents)} docs)"
                     )
                 else:
                     rerank_query = (
