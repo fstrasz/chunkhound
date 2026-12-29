@@ -199,7 +199,7 @@ chunkhound fetchurl https://example.com/rfc.pdf -q "how are retries bounded?"
 
 ## `chunkhound research`
 
-Deep code research. Generates a synthesized answer with citations by searching the codebase, reading relevant files, and using an LLM to analyze the results.
+Deep code research. Searches the codebase, reads relevant files, and uses an LLM to write a cited summary of about two pages at most: the direct answer, key facts with file and line locations, anything not found, and the cited sources.
 
 ```bash
 chunkhound research <query> [path] [options]

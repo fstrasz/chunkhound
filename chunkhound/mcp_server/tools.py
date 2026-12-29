@@ -540,7 +540,7 @@ WORKFLOW:
 3. **Pinpoint** — switch to search (regex/semantic) for exact file locations and symbol references
 4. **Inspect** — use Explore/grep/read for granular line-level follow-up
 
-WHAT IT RETURNS: Cited markdown report covering architecture overview, key code locations, component relationships, and cross-file data flows.
+WHAT IT RETURNS: Cited markdown summary of about two pages at most: the direct answer, key facts with file:line locations, anything not found, and the cited sources.
 
 EXAMPLES:
 - "How does authentication work?" — traces the full auth flow across files
