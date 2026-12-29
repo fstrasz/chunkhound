@@ -3,7 +3,6 @@
 import pytest
 
 from chunkhound.interfaces.llm_provider import LLMResponse
-from chunkhound.services import prompts
 from chunkhound.services.research import SynthesisEngine
 from chunkhound.services.research.shared.models import ResearchContext
 from tests.fixtures.fake_providers import FakeEmbeddingProvider
@@ -55,7 +54,16 @@ async def test_report_has_terse_format_and_lists_only_cited_sources(
     sources = (await report("[1]")).partition("## Sources")[2]
     assert "[1] cited.py" in sources
     assert "unused.py" not in sources
-    assert prompts.REPORT_FORMAT in systems[0]
+
+    report_format = systems[0].partition("<format>")[2]
+    assert "at most 700 words" in report_format
+    before_first_heading, _, _ = report_format.partition("## ")
+    assert "Direct answer to the question" in before_first_heading
+    key_facts, _, not_found = report_format.partition("## Key Facts")[2].partition(
+        "## Not Found"
+    )
+    assert "`path:start-end [N]`" in key_facts
+    assert "the sources do not answer" in not_found
 
     # An answer without citations still shows what was read.
     uncited = (await report("")).partition("## Sources")[2]
