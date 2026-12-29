@@ -50,7 +50,6 @@ from chunkhound.services.research.shared.models import (
     OUTPUT_TOKENS_WITH_REASONING,
     QUERY_EXPANSION_ENABLED,
     QUERY_EXPANSION_TOKENS,
-    SINGLE_PASS_MAX_SOURCE_TOKENS,
     TOKEN_BUDGET_PER_FILE,
     ResearchContext,
 )
@@ -385,12 +384,7 @@ class PluggableResearchService(ProgressEmitterMixin):
             input_tokens_used=selection_info["total_tokens"],
         )
 
-        # Synthesis sends the retrieved chunks, not the full files, so size on those
-        fits_single_pass = (
-            selection_info["source_tokens"] <= SINGLE_PASS_MAX_SOURCE_TOKENS
-        )
-
-        # Cluster files and extract facts in one pass (~50k tokens/cluster)
+        # Cluster files and extract facts in one pass (k-means with ~50k tokens/cluster)
         await self._emit_event(
             "fact_extraction",
             f"Clustering and extracting facts from {len(budgeted_files)} files",
@@ -401,7 +395,6 @@ class PluggableResearchService(ProgressEmitterMixin):
             root_query=query,
             llm_provider=self._llm_manager.get_utility_provider(),
             embedding_provider=self._embedding_manager.get_provider(),
-            semantic_clusters=not fits_single_pass,
         )
         cluster_groups = extraction_result.cluster_groups
         cluster_metadata = extraction_result.cluster_metadata
@@ -417,12 +410,9 @@ class PluggableResearchService(ProgressEmitterMixin):
                 facts_count=evidence_ledger.facts_count,
             )
 
-        # A single cluster gains nothing from map-reduce
-        if fits_single_pass or cluster_metadata["num_clusters"] == 1:
-            logger.info(
-                f"Using single-pass synthesis ({selection_info['source_tokens']:,} "
-                f"source tokens, ceiling {SINGLE_PASS_MAX_SOURCE_TOKENS:,})"
-            )
+        # If only 1 cluster, use single-pass (no benefit from map-reduce)
+        if cluster_metadata["num_clusters"] == 1:
+            logger.info("Single cluster detected - using single-pass synthesis")
             facts_context = evidence_ledger.get_facts_reduce_prompt_context()
             answer = await self._synthesis_engine._single_pass_synthesis(
                 chunks=prioritized_chunks,

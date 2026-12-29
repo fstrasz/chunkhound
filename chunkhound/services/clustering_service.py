@@ -340,31 +340,6 @@ class ClusteringService:
 
         return labels
 
-    def group_files_by_token_budget(
-        self, files: dict[str, str], max_tokens_per_group: int
-    ) -> tuple[list[ClusterGroup], dict[str, int]]:
-        """Pack files into token-bounded groups in path order, without embeddings.
-
-        A file larger than the bound gets a group of its own.
-
-        Args:
-            files: Dictionary mapping file_path -> file_content
-            max_tokens_per_group: Maximum tokens per group
-
-        Returns:
-            Tuple of (groups, metadata) where metadata contains num_clusters
-        """
-        groups: list[ClusterGroup] = []
-        for path in sorted(files):
-            tokens = self._llm_provider.estimate_tokens(files[path])
-            if not groups or groups[-1].total_tokens + tokens > max_tokens_per_group:
-                groups.append(ClusterGroup(len(groups), [], {}, 0))
-            group = groups[-1]
-            group.file_paths.append(path)
-            group.files_content[path] = files[path]
-            group.total_tokens += tokens
-        return groups, {"num_clusters": len(groups)}
-
     async def cluster_files_hdbscan_bounded(
         self,
         files: dict[str, str],

@@ -1,8 +1,7 @@
 """Clustered fact extraction - clusters files before LLM extraction.
 
 This module provides a unified fact extraction utility that:
-1. Clusters files with token bounds: HDBSCAN when synthesis reuses the clusters,
-   path order when it does not
+1. Clusters files using HDBSCAN with token bounds for natural semantic groupings
 2. Extracts facts from each cluster in parallel with proportional allocation
 3. Returns both the evidence ledger AND cluster groups for downstream reuse
 
@@ -41,7 +40,7 @@ class ClusteredExtractionResult:
 
     Attributes:
         evidence_ledger: Merged EvidenceLedger with facts from all clusters
-        cluster_groups: Cluster groups (reusable for synthesis)
+        cluster_groups: HDBSCAN cluster groups (reusable for synthesis)
         cluster_metadata: Clustering statistics (num_clusters, avg_tokens_per_cluster, etc.)
     """
 
@@ -55,13 +54,12 @@ async def extract_facts_with_clustering(
     root_query: str,
     llm_provider: LLMProvider,
     embedding_provider: EmbeddingProvider,
-    semantic_clusters: bool = True,
     min_tokens_per_cluster: int = MIN_TOKENS_PER_CLUSTER,
     max_tokens_per_cluster: int = MAX_TOKENS_PER_CLUSTER,
 ) -> ClusteredExtractionResult:
-    """Extract facts from files in token-bounded clusters.
+    """Extract facts from files using HDBSCAN bounded clustering.
 
-    Clusters files with token bounds, then extracts facts from each
+    Clusters files via HDBSCAN with token bounds, then extracts facts from each
     cluster in parallel with proportional fact allocation. Returns both the
     evidence ledger AND the cluster groups, enabling reuse in downstream synthesis.
 
@@ -74,16 +72,13 @@ async def extract_facts_with_clustering(
         root_query: Research query for context
         llm_provider: LLM provider for fact extraction (utility model)
         embedding_provider: Embedding provider for clustering
-        semantic_clusters: Cluster by embedding similarity (HDBSCAN), for reuse in
-            map-reduce synthesis. False groups files in path order and skips
-            embedding them.
-        min_tokens_per_cluster: Minimum tokens per cluster (HDBSCAN only)
-        max_tokens_per_cluster: Maximum tokens per cluster
+        min_tokens_per_cluster: Minimum tokens per cluster (HDBSCAN bound)
+        max_tokens_per_cluster: Maximum tokens per cluster (HDBSCAN bound)
 
     Returns:
         ClusteredExtractionResult with:
         - evidence_ledger: Merged facts from all clusters
-        - cluster_groups: Cluster groups (reuse for synthesis)
+        - cluster_groups: HDBSCAN cluster groups (reuse for synthesis)
         - cluster_metadata: Clustering stats (num_clusters, etc.)
     """
     if not files:
@@ -98,23 +93,16 @@ async def extract_facts_with_clustering(
         llm_provider=llm_provider,
     )
 
-    if semantic_clusters:
-        (
-            cluster_groups,
-            metadata,
-        ) = await clustering_service.cluster_files_hdbscan_bounded(
-            files,
-            min_tokens_per_cluster=min_tokens_per_cluster,
-            max_tokens_per_cluster=max_tokens_per_cluster,
-        )
-    else:
-        cluster_groups, metadata = clustering_service.group_files_by_token_budget(
-            files, max_tokens_per_cluster
-        )
+    # Use HDBSCAN with token bounds for natural semantic groupings
+    cluster_groups, metadata = await clustering_service.cluster_files_hdbscan_bounded(
+        files,
+        min_tokens_per_cluster=min_tokens_per_cluster,
+        max_tokens_per_cluster=max_tokens_per_cluster,
+    )
 
     logger.info(
-        f"Clustered {len(files)} files into {metadata['num_clusters']} groups "
-        f"(max {max_tokens_per_cluster:,} tokens) for fact extraction"
+        f"Clustered {len(files)} files into {metadata['num_clusters']} HDBSCAN groups "
+        f"(bounds: [{min_tokens_per_cluster:,}, {max_tokens_per_cluster:,}]) for fact extraction"
     )
 
     # Convert ClusterGroup objects to extraction format with proportional fact allocation
