@@ -108,7 +108,7 @@ SINGLE_PASS_TIMEOUT_SECONDS = 600  # 10 minutes timeout for large synthesis call
 # WHY: OUTPUT_TOKENS_WITH_REASONING is FIXED at 30k for all queries (reasoning models need this)
 # This allows reasoning models to use thinking tokens while producing appropriately sized output
 # NOTE: Only INPUT budget scales dynamically based on repository size, output is fixed
-TARGET_OUTPUT_TOKENS = 3_000  # ~1,000-word report plus its citations
+TARGET_OUTPUT_TOKENS = 3_000  # ~700-word report plus its citations
 
 # NOTE: Elbow Detection Replaces Repo-Size Scaling (2024-12)
 # The v1 synthesis engine now uses Kneedle algorithm elbow detection to determine

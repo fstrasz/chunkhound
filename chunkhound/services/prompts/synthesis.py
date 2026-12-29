@@ -59,7 +59,7 @@ CITATION_REQUIREMENTS = (
 
 # Shape and length of the final answer, shared by single-pass and reduce
 REPORT_FORMAT = """<format>
-Write an executive summary of at most 1,000 words, shorter when the question allows. \
+Write an executive summary of at most 700 words, shorter when the question allows. \
 Use exactly this shape:
 
 [Direct answer to the question: one short paragraph, no heading]
@@ -75,7 +75,8 @@ Omit this section when every part is answered]
 Rules:
 - Answer every part of the question. Order facts by importance, or by execution \
 order when the question asks about a flow
-- Include only facts the reader needs to act on the answer
+- Include only facts the reader needs to act on the answer: usually 6 to 12
+- Write the full path from the Source References table in every location
 - No diagrams, code listings, background, restated conclusions, or draft notes
 - Do not write a source list; one is appended automatically
 </format>"""
