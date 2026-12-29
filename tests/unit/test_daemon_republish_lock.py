@@ -99,6 +99,21 @@ async def serving_daemon(
 
 
 @pytest.mark.asyncio
+async def test_daemon_shuts_down_when_no_client_registers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(daemon_server, "_FIRST_CLIENT_TIMEOUT", 0.5)
+    async with serving_daemon(tmp_path, monkeypatch) as discovery:
+        published = [discovery.get_lock_path(), discovery.get_registry_entry_path()]
+        socket_path = discovery.get_socket_path()
+        if not socket_path.startswith("tcp:"):
+            published.append(Path(socket_path))
+        assert all(path.exists() for path in published)
+
+        await wait_until(lambda: not any(path.exists() for path in published))
+
+
+@pytest.mark.asyncio
 async def test_serving_daemon_republishes_deleted_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

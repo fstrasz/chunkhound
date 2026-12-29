@@ -33,6 +33,10 @@ _DEFAULT_SHUTDOWN_DELAY = 0.0
 # The lock is the only way a proxy finds the daemon (it carries the
 # auth token); without it every new proxy starts a second daemon.
 _PUBLICATION_CHECK_INTERVAL = 5.0
+# How long a published daemon waits for its first client. The proxy that
+# started it normally registers within seconds of publication; if that proxy
+# died during startup, no disconnect will ever trigger shutdown.
+_FIRST_CLIENT_TIMEOUT = 60.0
 
 
 class ChunkHoundDaemon(MCPServerBase):
@@ -62,6 +66,7 @@ class ChunkHoundDaemon(MCPServerBase):
         self._publication_task: asyncio.Task[None] | None = None
         self._publication_warnings: dict[str, str] = {}
         self._delayed_shutdown_task: asyncio.Task[None] | None = None
+        self._first_client_task: asyncio.Task[None] | None = None
         self._client_manager = ClientManager(on_empty=self._on_all_clients_gone)
         # True only after we successfully bound the socket and published our lock.
         self._lock_written = False
@@ -96,7 +101,7 @@ class ChunkHoundDaemon(MCPServerBase):
     # ------------------------------------------------------------------
 
     async def run(self) -> None:
-        """Start the IPC server and run until all clients disconnect."""
+        """Run the IPC server until all clients disconnect or none ever registers."""
         try:
             # Register SIGTERM / SIGINT handlers so the daemon shuts down
             # gracefully (runs _graceful_shutdown) instead of being killed hard.
@@ -165,6 +170,11 @@ class ChunkHoundDaemon(MCPServerBase):
                     return
 
                 self._lock_written = True
+                # No await since write_lock(), so no client can have
+                # registered before this timer exists.
+                self._first_client_task = asyncio.create_task(
+                    self._shutdown_without_first_client()
+                )
                 self._mark_startup_exposure_ready()
                 try:
                     # The socket may already be connectable by the time we publish
@@ -228,6 +238,14 @@ class ChunkHoundDaemon(MCPServerBase):
         task = asyncio.create_task(self._delayed_shutdown())
         self._delayed_shutdown_task = task
         task.add_done_callback(self._clear_delayed_shutdown_task)
+
+    async def _shutdown_without_first_client(self) -> None:
+        """Shut down unless cancelled by the first client registration."""
+        await asyncio.sleep(_FIRST_CLIENT_TIMEOUT)
+        self.debug_log(
+            f"No client registered within {_FIRST_CLIENT_TIMEOUT}s — shutting down"
+        )
+        self._shutdown_event.set()
 
     async def _watch_publication(self) -> None:
         """Repair missing or stale publication records while serving."""
@@ -335,6 +353,8 @@ class ChunkHoundDaemon(MCPServerBase):
                 return  # Reject malformed registration frame
             client_id = str(uuid.uuid4())
             self._client_manager.register(client_id, pid, writer)
+            if self._first_client_task is not None:
+                self._first_client_task.cancel()
             self.debug_log(f"Client registered: id={client_id} pid={pid}")
 
             # Acknowledge
@@ -413,6 +433,7 @@ class ChunkHoundDaemon(MCPServerBase):
             self.debug_log(f"Client close error (non-fatal): {e}")
 
         await self._cancel_task(self._pid_poll_task)
+        await self._cancel_task(self._first_client_task)
 
         delayed_shutdown_task = self._delayed_shutdown_task
         if delayed_shutdown_task is not None:
