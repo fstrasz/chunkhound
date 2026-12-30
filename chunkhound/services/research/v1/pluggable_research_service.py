@@ -221,7 +221,7 @@ class PluggableResearchService(ProgressEmitterMixin):
         max_depth = 1
         logger.info(f"Using max_depth={max_depth} (fixed)")
 
-        # Calculate synthesis budgets (output-only, input determined by elbow detection)
+        # Calculate synthesis budgets (output-only, input set by exploration strategy)
         synthesis_budgets = self._calculate_synthesis_budgets()
         logger.info(
             f"Synthesis output budget: {synthesis_budgets['output_tokens']:,} tokens"
@@ -364,7 +364,7 @@ class PluggableResearchService(ProgressEmitterMixin):
                 },
             )
 
-        # Pass pre-filtered chunks to synthesis (elbow detection done in exploration strategies)
+        # Pass the exploration strategy's chunks to synthesis
         (
             prioritized_chunks,
             budgeted_files,
@@ -1008,7 +1008,7 @@ class PluggableResearchService(ProgressEmitterMixin):
         """Calculate synthesis token budgets.
 
         Output budget is FIXED at 30k tokens for reasoning models (includes thinking + output).
-        Input budget is determined by elbow detection (relevance-based filtering), not repo size.
+        Input is whatever the exploration strategy returns, not a budget by repo size.
 
         Returns:
             Dictionary with output_tokens (fixed at 30k for LLM output limit)

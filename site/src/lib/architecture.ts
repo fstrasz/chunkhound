@@ -50,7 +50,7 @@ export const RESEARCH_PHASES: ResearchPhase[] = [
     mechanisms: [
       { title: "Semantic search", detail: "Finds code by meaning (HNSW kNN)." },
       { title: "Regex", detail: "Finds it by name, pattern, or symbol." },
-      { title: "Rerank", detail: "Scores every candidate; keeps the elbow." },
+      { title: "Rerank", detail: "Scores every candidate against the question." },
       {
         title: "Utility LLM",
         detail: "Follow-ups, imports, and gaps until results plateau.",

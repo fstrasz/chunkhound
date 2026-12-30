@@ -4,8 +4,7 @@ Tests verify that:
 1. ParallelExplorationStrategy implements the ExplorationStrategy protocol
 2. Both BFS and WideCoverage strategies run concurrently
 3. Results are properly merged and deduplicated
-4. Unified elbow detection is applied after merging
-5. File reading happens after elbow filtering
+4. Every merged chunk reaches file reading, best score first
 """
 
 import pytest
@@ -190,40 +189,47 @@ class TestParallelExplorationStrategy:
         assert "wide" in stats
         assert stats["wide"]["gaps_filled"] == 1
         assert "merged_chunks" in stats
-        assert "elbow_filter" in stats
 
     @pytest.mark.asyncio
-    async def test_file_reading_after_elbow_filter(
+    async def test_every_merged_chunk_reaches_file_reading_best_first(
         self, mock_strategy: ParallelExplorationStrategy
     ) -> None:
-        """File reading should happen after elbow filtering."""
+        """Low-scoring chunks are kept, and the best-scoring ones are read first."""
         mock_strategy._bfs.explore_raw = AsyncMock(
             return_value=(
-                [{"chunk_id": "1", "file_path": "a.py", "rerank_score": 0.9}],
+                [
+                    {"chunk_id": "low", "file_path": "low.py", "score": 0.05},
+                    {"chunk_id": "best", "file_path": "best.py", "score": 0.9},
+                ],
                 {},
             )
         )
         mock_strategy._wide.explore_raw = AsyncMock(
             return_value=(
-                [{"chunk_id": "2", "file_path": "b.py", "rerank_score": 0.8}],
+                [
+                    {"chunk_id": "mid", "file_path": "mid.py", "rerank_score": 0.3},
+                    {"chunk_id": "high", "file_path": "high.py", "rerank_score": 0.85},
+                    {"chunk_id": "tail", "file_path": "tail.py", "rerank_score": 0.2},
+                ],
                 {},
             )
         )
         mock_strategy._file_reader.read_files_with_budget = AsyncMock(
-            return_value={"a.py": "content_a", "b.py": "content_b"}
+            return_value={"best.py": "content"}
         )
 
-        chunks, _, files = await mock_strategy.explore(
+        chunks, stats, _ = await mock_strategy.explore(
             root_query="test",
             initial_chunks=[{"chunk_id": "0"}],
             phase1_threshold=0.5,
         )
 
-        # File reader should be called with filtered chunks
-        mock_strategy._file_reader.read_files_with_budget.assert_called_once()
+        expected = ["best", "high", "mid", "tail", "low"]
         call_args = mock_strategy._file_reader.read_files_with_budget.call_args
-        # Should be called with max_tokens=None (unlimited after elbow)
+        assert [c["chunk_id"] for c in call_args.kwargs["chunks"]] == expected
         assert call_args.kwargs["max_tokens"] is None
+        assert [c["chunk_id"] for c in chunks] == expected
+        assert stats["chunks_after"] == stats["merged_chunks"] == 5
 
     @pytest.mark.asyncio
     async def test_empty_initial_chunks_returns_early(

@@ -69,13 +69,13 @@ class SynthesisEngine:
     managing file selection and LLM calls for answer generation.
 
     Key responsibilities:
-        1. File selection: Include all files from elbow-filtered chunks
+        1. File selection: Include all files from the exploration strategy's chunks
         2. Single-pass synthesis: Generate answers in one LLM call
         3. Map-reduce synthesis: Cluster and combine for large result sets
         4. Citation management: Build and validate numbered file references
 
     Architecture:
-        - Input selection: Elbow detection filters irrelevant chunks (no token cap)
+        - Input selection: Done by the exploration strategy (no token cap)
         - Output tokens: Fixed budget for LLM call limits
         - Footer: Appended outside token budget (~100-500 tokens)
     """
@@ -105,15 +105,15 @@ class SynthesisEngine:
         root_query: str,
         synthesis_budgets: dict[str, int],
     ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, Any]]:
-        """Pass through pre-filtered chunks and files for synthesis.
+        """Pass through the exploration strategy's chunks and files for synthesis.
 
-        Filtering (elbow detection, reranking) is now done in the exploration
-        strategy before data reaches synthesis. This method simply calculates
-        token counts for logging/metadata purposes.
+        Any filtering is done in the exploration strategy before data reaches
+        synthesis. This method simply calculates token counts for
+        logging/metadata purposes.
 
         Args:
-            chunks: Pre-filtered chunks from exploration strategy
-            files: Pre-filtered file contents from exploration strategy
+            chunks: Chunks from exploration strategy
+            files: File contents from exploration strategy
             root_query: Original research query (unused, kept for API compat)
             synthesis_budgets: Dynamic budgets (unused, kept for API compat)
 

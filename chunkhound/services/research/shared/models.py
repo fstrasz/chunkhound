@@ -110,12 +110,9 @@ SINGLE_PASS_TIMEOUT_SECONDS = 600  # 10 minutes timeout for large synthesis call
 # NOTE: Only INPUT budget scales dynamically based on repository size, output is fixed
 TARGET_OUTPUT_TOKENS = 3_000  # ~700-word report plus its citations
 
-# NOTE: Elbow Detection Replaces Repo-Size Scaling (2024-12)
-# The v1 synthesis engine now uses Kneedle algorithm elbow detection to determine
-# the relevance cutoff for chunks, rather than scaling input budgets based on
-# repository size (LOC). This provides data-driven cutoffs based on actual
-# score distributions rather than arbitrary size-based thresholds.
-# See: chunkhound/services/research/shared/elbow_detection.py
+# NOTE: Synthesis input is not scaled by repository size (LOC)
+# The v1 and v2 algorithms cut the explored chunks at the elbow of their score
+# curve (shared/elbow_detection.py). v3 passes every merged chunk on.
 
 # Output control
 REQUIRE_CITATIONS = True  # Validate file:line format

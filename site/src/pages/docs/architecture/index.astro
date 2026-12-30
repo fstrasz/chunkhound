@@ -62,13 +62,13 @@ const toc = [
     <h2 id="cutoff">The adaptive cutoff</h2>
     <p>
         Most systems keep a fixed top-k, or scale the budget to repository size.
-        ChunkHound reads the score distribution of the query itself and cuts at
-        its natural elbow — the point that falls farthest from the line between
-        the best and worst scores. When the curve has no clear elbow the result
-        set is kept whole rather than truncated to a guess, while the follow-up
-        thresholds that guide exploration fall back to the median score. A broad
-        question keeps more results; a narrow one keeps less, with no
-        per-repository tuning.
+        Each follow-up search ChunkHound runs reads its own score distribution
+        and cuts at its natural elbow — the point that falls farthest from the
+        line between the best and worst scores. When the curve has no clear
+        elbow, the cut falls back to the median score. What the searches keep is
+        then merged and kept whole: synthesis sees every result, with no second
+        cutoff. A broad question keeps more results; a narrow one keeps less,
+        with no per-repository tuning.
     </p>
     <ElbowChart />
     <p class="result">No fixed top-k. The score curve sets the cutoff.</p>

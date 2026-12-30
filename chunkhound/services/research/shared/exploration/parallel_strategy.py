@@ -1,8 +1,8 @@
 """Parallel exploration strategy (v3 algorithm).
 
 Runs BFS and WideCoverage exploration strategies concurrently,
-merges results, deduplicates by chunk_id, and applies a single
-unified elbow detection pass before file reading.
+merges results, deduplicates by chunk_id, and reads files for
+every merged chunk.
 """
 
 import asyncio
@@ -12,7 +12,6 @@ from loguru import logger
 
 from chunkhound.services.research.shared.chunk_dedup import get_chunk_id
 from chunkhound.services.research.shared.exploration.elbow_filter import (
-    filter_chunks_by_elbow,
     get_unified_score,
 )
 
@@ -38,8 +37,7 @@ class ParallelExplorationStrategy:
     The strategy:
     1. Runs BFS and WideCoverage strategies concurrently (both return raw chunks)
     2. Merges and deduplicates chunks by chunk_id (keeping highest score)
-    3. Applies a single unified elbow detection pass on merged set
-    4. Reads files for filtered chunks
+    3. Reads files for every merged chunk, best score first
     """
 
     def __init__(
@@ -54,7 +52,7 @@ class ParallelExplorationStrategy:
         Args:
             bfs_strategy: BFS exploration strategy instance
             wide_strategy: WideCoverage exploration strategy instance
-            file_reader: FileReader for reading file contents after elbow detection
+            file_reader: FileReader for reading file contents after merging
             llm_manager: LLM manager for token estimation during file reading
         """
         self._bfs = bfs_strategy
@@ -78,7 +76,7 @@ class ParallelExplorationStrategy:
         """Execute parallel exploration without post-processing.
 
         Runs BFS and WideCoverage explore_raw() concurrently, merges results.
-        Returns raw merged chunks without elbow detection or file reading.
+        Returns raw merged chunks without file reading.
 
         Args:
             root_query: Original research query (injected in all LLM prompts)
@@ -187,10 +185,10 @@ class ParallelExplorationStrategy:
         path_filter: str | None = None,
         constants_context: str = "",
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str]]:
-        """Execute parallel exploration with unified elbow detection.
+        """Execute parallel exploration and read the files behind every chunk.
 
         Delegates to explore_raw() for concurrent strategy execution and merging,
-        then applies elbow detection and reads files.
+        then reads files for all merged chunks.
 
         Args:
             root_query: Original research query (injected in all LLM prompts)
@@ -201,7 +199,7 @@ class ParallelExplorationStrategy:
 
         Returns:
             Tuple of (expanded_chunks, exploration_stats, file_contents):
-                - expanded_chunks: All chunks after merge, dedupe, and elbow filter
+                - expanded_chunks: All chunks after merge and dedupe, best score first
                 - exploration_stats: Combined stats from both strategies
                 - file_contents: Pre-read file contents (path -> content)
         """
@@ -219,7 +217,6 @@ class ParallelExplorationStrategy:
                 [],
                 {
                     **raw_stats,
-                    "elbow_filter": {"method": "passthrough", "reason": "empty_input"},
                     "chunks_before": len(initial_chunks),
                     "chunks_after": 0,
                     "chunks_added": -len(initial_chunks),
@@ -228,38 +225,31 @@ class ParallelExplorationStrategy:
                 {},
             )
 
-        # Apply unified elbow detection (score_key=None uses get_unified_score)
-        filtered_chunks, elbow_stats = filter_chunks_by_elbow(
-            merged_chunks, score_key=None
-        )
-        logger.info(
-            f"ParallelExplorationStrategy: Elbow filter kept "
-            f"{len(filtered_chunks)}/{len(merged_chunks)} chunks"
-        )
+        # Best first: git-history and web sources are read in this order until
+        # their byte budget runs out.
+        merged_chunks.sort(key=get_unified_score, reverse=True)
 
-        # Read files for filtered chunks (no token budget - elbow already filtered)
         logger.info(
             f"ParallelExplorationStrategy: Reading files for "
-            f"{len(filtered_chunks)} chunks"
+            f"{len(merged_chunks)} chunks"
         )
         file_contents = await self._file_reader.read_files_with_budget(
-            chunks=filtered_chunks,
+            chunks=merged_chunks,
             llm_manager=self._llm_manager,
-            max_tokens=None,  # Unlimited - elbow already filtered
+            max_tokens=None,
         )
         logger.info(f"ParallelExplorationStrategy: Read {len(file_contents)} files")
 
         # Aggregate stats
         stats: dict[str, Any] = {
             **raw_stats,
-            "elbow_filter": elbow_stats,
             "chunks_before": len(initial_chunks),
-            "chunks_after": len(filtered_chunks),
-            "chunks_added": len(filtered_chunks) - len(initial_chunks),
+            "chunks_after": len(merged_chunks),
+            "chunks_added": len(merged_chunks) - len(initial_chunks),
             "files_read": len(file_contents),
         }
 
-        return filtered_chunks, stats, file_contents
+        return merged_chunks, stats, file_contents
 
     def _merge_and_dedupe(
         self,

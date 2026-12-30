@@ -57,7 +57,7 @@ class ExplorationStrategy(Protocol):
         """Execute exploration without post-processing (for parallel composition).
 
         Used by ParallelExplorationStrategy to run multiple strategies concurrently,
-        then apply unified elbow detection and file reading on merged results.
+        then read files for the merged results.
 
         Args:
             root_query: Original research query (injected in all LLM prompts)

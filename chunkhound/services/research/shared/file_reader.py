@@ -272,7 +272,6 @@ class FileReader:
         """Read files containing chunks within optional token budget.
 
         When max_tokens is None (default), reads all files without budget constraint.
-        Use this after elbow detection has already filtered chunks by relevance.
 
         Args:
             chunks: List of chunks

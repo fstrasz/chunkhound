@@ -204,8 +204,7 @@ class WideCoverageStrategy:
 
         Returns raw chunks from depth exploration and gap detection without
         elbow detection or file reading. The caller (ParallelExplorationStrategy)
-        handles unified elbow detection and file reading after merging results
-        from multiple strategies.
+        handles file reading after merging results from multiple strategies.
 
         Args:
             root_query: Original research query

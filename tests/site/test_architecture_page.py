@@ -40,8 +40,8 @@ def test_architecture_page_states_the_adaptive_cutoff_contract() -> None:
 
     assert "No fixed top-k. The score curve sets the cutoff." in text
 
-    # No elbow means the result set is kept whole; the median is only the
-    # fallback for exploration's intermediate follow-up thresholds.
+    # The elbow, or else the median, cuts each follow-up search; the merged
+    # result set is kept whole.
     assert "elbow" in text
     assert "kept whole" in text
     assert "median" in text

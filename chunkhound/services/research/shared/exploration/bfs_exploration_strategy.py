@@ -710,8 +710,8 @@ class BFSExplorationStrategy:
         """Execute BFS exploration without elbow filtering (for parallel mode).
 
         Returns raw aggregated chunks without elbow detection or file reading.
-        The caller (ParallelExplorationStrategy) handles unified elbow detection
-        and file reading after merging results from multiple strategies.
+        The caller (ParallelExplorationStrategy) handles file reading after
+        merging results from multiple strategies.
 
         Args:
             root_query: Original research query
