@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::consumer::{
-    BatchRunResult, BatchRunner, Clock, ConsumerRuntime, FolderExpander, NoopFolderExpander,
+    BatchRunResult, BatchRunner, Clock, ConsumerRuntime, FolderExpandError, FolderExpander,
+    NoopFolderExpander,
 };
 use super::state_machine::RealtimeConsumerConfig;
 use super::types::{Batch, EventKind, OverflowState, RunOutcome};
@@ -98,7 +99,7 @@ struct FakeFolderExpander {
 }
 
 impl FolderExpander for FakeFolderExpander {
-    fn expand(&self, _dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    fn expand(&self, _dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), FolderExpandError> {
         Ok((self.changes.clone(), Vec::new()))
     }
 }

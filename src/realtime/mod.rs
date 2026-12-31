@@ -33,8 +33,8 @@ pub mod consumer;
 #[allow(unused_imports)]
 // Re-exported for sibling modules and tests through `crate::realtime::*`.
 pub use consumer::{
-    BatchRunResult, BatchRunner, Clock, ConsumerRuntime, ConsumerStatus, FolderExpander,
-    RustRealtimeConsumer, SystemClock,
+    BatchRunResult, BatchRunner, Clock, ConsumerRuntime, ConsumerStatus, FolderExpandError,
+    FolderExpander, RustRealtimeConsumer, SystemClock,
 };
 #[allow(unused_imports)]
 // Re-exported for sibling modules and tests through `crate::realtime::*`.

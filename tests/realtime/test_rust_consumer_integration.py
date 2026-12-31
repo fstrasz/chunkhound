@@ -342,6 +342,55 @@ def test_real_consumer_folder_rename_reconciles_both_prefixes(real_env):
     assert consumer.status()["last_error"] is None
 
 
+def test_real_consumer_keeps_a_new_folder_batch_through_a_database_hold(real_env):
+    """A save and a new folder that share a batch while compaction holds the
+    database stay queued, and both are indexed once the hold ends."""
+    root, _db_dir, config, services, provider, start_consumer = real_env
+    service = RealtimeIndexingService(services, config)
+    consumer = start_consumer(
+        max_files=100,
+        max_wait_seconds=1000.0,
+        folder_discovery=service._collect_supported_files,
+    )
+    saved = root / "saved.py"
+    _write(saved, "def saved_marker():\n    return 1\n")
+    package = root / "package"
+    package.mkdir()
+    inside = package / "inside.py"
+    _write(inside, "def inside_marker():\n    return 2\n")
+
+    provider._executor.set_compaction_in_progress(True)
+    try:
+        consumer.submit_event("modified", str(saved))
+        # Past the quiet period, so the folder request flushes the save with it.
+        time.sleep(0.7)
+        consumer.submit_event("dir_created", str(package))
+        _wait_until(
+            lambda: consumer.status()["batches_run"] >= 1,
+            message="batch attempted during the hold",
+        )
+        held = consumer.status()
+        assert held["last_batch_files_to_change"] == 1
+        assert held["last_batch_dirs"] == 1
+        assert held["failed"] == 0, held["last_error"]
+        assert held["last_batch_outcome"] == "database_busy"
+    finally:
+        provider._executor.set_compaction_in_progress(False)
+
+    _wait_until(
+        lambda: (
+            _file_row(provider, saved) is not None
+            and _file_row(provider, inside) is not None
+        ),
+        message="save and folder indexed after the hold",
+    )
+    _wait_until(
+        lambda: consumer.status()["last_error"] is None,
+        message="busy error cleared by the completed batch",
+    )
+    assert consumer.status()["failed"] == 0
+
+
 def test_real_consumer_directory_delete_respects_prefix_boundary(real_env):
     """PR #831 review issue 11: deleting prefix ``sub`` must not touch ``sub2``.
 

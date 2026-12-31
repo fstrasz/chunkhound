@@ -111,11 +111,19 @@ pub trait BatchRunner: Send + Sync {
     fn run(&self, batch: &Batch, cancel: &PipelineCancellationToken) -> BatchRunResult;
 }
 
+/// Why a folder expansion failed, with the underlying error text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FolderExpandError {
+    /// Another owner holds the database, so the batch must stay queued.
+    DatabaseBusy(String),
+    Failed(String),
+}
+
 /// Expands a folder reconcile request into `(files_to_change,
 /// files_to_delete)`. The production adapter calls Python's folder discovery
 /// and reads the database rows under the prefix.
 pub trait FolderExpander: Send + Sync {
-    fn expand(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String>;
+    fn expand(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), FolderExpandError>;
 }
 
 /// A folder expander that reports no files. Used when folder expansion is not
@@ -123,7 +131,7 @@ pub trait FolderExpander: Send + Sync {
 pub struct NoopFolderExpander;
 
 impl FolderExpander for NoopFolderExpander {
-    fn expand(&self, _dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    fn expand(&self, _dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), FolderExpandError> {
         Ok((Vec::new(), Vec::new()))
     }
 }
@@ -369,8 +377,8 @@ impl ConsumerRuntime {
         let mut changes: Vec<PathBuf> = batch.files_to_change.clone();
         let mut deletes: Vec<PathBuf> = batch.files_to_delete.clone();
 
-        // Folder expansion. A failed expansion is reported, not swallowed: the
-        // caller turns it into a run failure so the retry budget applies.
+        // Folder expansion. It runs before any write, so a busy database can
+        // requeue the whole batch; any other error fails it.
         for dir in &batch.dirs_to_index {
             match self
                 .folder
@@ -382,9 +390,15 @@ impl ConsumerRuntime {
                     changes.append(&mut c);
                     deletes.append(&mut d);
                 }
-                Err(message) => {
+                Err(error) => {
+                    let (outcome, message) = match error {
+                        FolderExpandError::DatabaseBusy(message) => {
+                            (RunOutcome::DatabaseBusy, message)
+                        }
+                        FolderExpandError::Failed(message) => (RunOutcome::Failed, message),
+                    };
                     self.set_error(format!("folder expansion failed for {dir:?}: {message}"));
-                    return RunOutcome::Failed;
+                    return outcome;
                 }
             }
         }
@@ -1027,29 +1041,44 @@ struct PyFolderExpander {
 }
 
 impl FolderExpander for PyFolderExpander {
-    fn expand(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    fn expand(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), FolderExpandError> {
         Python::with_gil(|py| {
+            let failed = |err: PyErr| FolderExpandError::Failed(err.to_string());
             let result = self
                 .callback
                 .bind(py)
                 .call1((dir.to_string_lossy().to_string(),))
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| {
+                    if is_database_busy(py, &err) {
+                        FolderExpandError::DatabaseBusy(err.to_string())
+                    } else {
+                        failed(err)
+                    }
+                })?;
             // The discovery callback reconciles the folder: `files` are the
             // on-disk files that need indexing (changes), `deletes` are the
             // database rows under the prefix that are no longer on disk. A
             // bare list is accepted as the changes-only form.
             let (files_obj, deletes_obj) = match result.downcast::<PyDict>() {
                 Ok(dict) => (
-                    dict.get_item("files").map_err(|err| err.to_string())?,
-                    dict.get_item("deletes").map_err(|err| err.to_string())?,
+                    dict.get_item("files").map_err(failed)?,
+                    dict.get_item("deletes").map_err(failed)?,
                 ),
                 Err(_) => (Some(result), None),
             };
-            let files = extract_paths(files_obj.as_ref()).map_err(|err| err.to_string())?;
-            let deletes = extract_paths(deletes_obj.as_ref()).map_err(|err| err.to_string())?;
+            let files = extract_paths(files_obj.as_ref()).map_err(failed)?;
+            let deletes = extract_paths(deletes_obj.as_ref()).map_err(failed)?;
             Ok((files, deletes))
         })
     }
+}
+
+/// Whether `err` is the provider's fast-fail for a database held by compaction
+/// or a Rust run: the same base class the Python batch runner reports as busy.
+fn is_database_busy(py: Python<'_>, err: &PyErr) -> bool {
+    py.import_bound("chunkhound.providers.database.serial_executor")
+        .and_then(|module| module.getattr("DatabaseTemporarilyUnavailableError"))
+        .is_ok_and(|busy| err.is_instance_bound(py, &busy))
 }
 
 /// Extract a `Vec<PathBuf>` from an optional Python list of path strings.
