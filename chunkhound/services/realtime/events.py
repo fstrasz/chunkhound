@@ -102,7 +102,23 @@ def normalize_file_path(path: Path | str) -> str:
 
 
 QueueResultCallback = Callable[[str, Path, bool, str | None], None]
-AdmissionCallback = Callable[[str, Path, bool], bool]
+
+
+class AdmissionCallback(Protocol):
+    """Decides an event's admission given the path filter's verdict.
+
+    ``excluded_dir`` is given for a delete the filter rejected because a
+    directory above it is excluded: the topmost such directory, in the tree.
+    """
+
+    def __call__(
+        self,
+        event_type: str,
+        file_path: Path,
+        should_index: bool,
+        *,
+        excluded_dir: Path | None = None,
+    ) -> bool: ...
 
 
 class EventsLostCallback(Protocol):
@@ -151,12 +167,15 @@ class SimpleEventHandler:
         admission_callback: AdmissionCallback | None = None,
         events_lost_callback: EventsLostCallback | None = None,
         submit_callback: Callable[[str, Path], tuple[bool, str | None]] | None = None,
+        excluded_event_callback: Callable[[str, Path], None] | None = None,
     ):
         self.config = config
         self.loop = loop
         self._queue_result_callback = queue_result_callback
         self._source_event_callback = source_event_callback
         self._filtered_event_callback = filtered_event_callback
+        # Records a rejected event in one call instead of source then filtered.
+        self._excluded_event_callback = excluded_event_callback
         self._admission_callback = admission_callback
         self._events_lost_callback = events_lost_callback
         # Events are handed to the native consumer's `submit_event` directly
@@ -224,8 +243,14 @@ class SimpleEventHandler:
         3. For files, the admission callback has the last word. It can reject
            the event, or keep the delete of an indexed file that steps 1 or 2
            rejected; that delete is queued under its name in the tree.
+
+        A delete is recorded before admission, which may wait on the database:
+        a status read must count the event as of its arrival. Any other event is
+        decided from the path alone, so it is decided first and a rejected one
+        is recorded in one call.
         """
-        self._record_source_event(event_type, in_tree)
+        if event_type == "deleted":
+            self._record_source_event(event_type, in_tree)
         if event_type == "dir_created":
             admitted = self._path_filter.admits_new_directory(in_tree)
         else:
@@ -237,14 +262,25 @@ class SimpleEventHandler:
         # Only an indexed delete can override rejection, including a parent
         # outside the root. The database owns the logical name in that case.
         if event_type != "dir_created" and self._admission_callback is not None:
-            if not self._admission_callback(event_type, in_tree, path is not None):
+            excluded_dir = None
+            if event_type == "deleted" and not admitted:
+                excluded_dir = self._path_filter.excluded_directory_of(in_tree)
+            if not self._admission_callback(
+                event_type, in_tree, path is not None, excluded_dir=excluded_dir
+            ):
                 path = None
             elif event_type == "deleted" and path is None:
                 path = in_tree
-        if path is None:
-            self._record_filtered_event(event_type, in_tree)
+        if event_type == "deleted":
+            if path is None:
+                self._record_filtered_event(event_type, in_tree)
+                return
+        elif path is None:
+            self._record_rejected_event(event_type, in_tree)
+            return
         else:
-            self._queue_event(event_type, path)
+            self._record_source_event(event_type, in_tree)
+        self._queue_event(event_type, path)
 
     def _should_index(self, file_path: Path) -> bool:
         """Filter one file for the Rust consumer's folder discovery."""
@@ -304,5 +340,16 @@ class SimpleEventHandler:
         try:
             if self._filtered_event_callback:
                 self._filtered_event_callback(event_type, file_path)
+        except Exception:
+            pass
+
+    def _record_rejected_event(self, event_type: str, file_path: Path) -> None:
+        """Record an event that was rejected before it was recorded."""
+        if self._excluded_event_callback is None:
+            self._record_source_event(event_type, file_path)
+            self._record_filtered_event(event_type, file_path)
+            return
+        try:
+            self._excluded_event_callback(event_type, file_path)
         except Exception:
             pass

@@ -131,6 +131,21 @@ class RealtimePathFilter:
         """
         return bool(self._ignore_rule_matches(dir_path, is_dir=True))
 
+    def excluded_directory_of(self, file_path: Path) -> Path | None:
+        """The topmost directory above ``file_path`` that a fixed rule excludes.
+
+        Call it after ``should_index`` rejected the file. Returns None when no
+        fixed workspace rule excludes the file's directory: other rules can
+        change, so nothing may be kept for a directory they exclude.
+        """
+        directory = self._engine_path(file_path).parent
+        engine = self._engine
+        if engine is None or not self._dir_decisions.get(str(directory)):
+            return None
+        while engine.excludes_workspace_subtree(directory.parent):
+            directory = directory.parent
+        return directory
+
     def admits_new_directory(self, dir_path: Path) -> bool:
         """Return whether a created directory may start an indexing walk.
 
