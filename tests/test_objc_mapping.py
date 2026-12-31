@@ -152,11 +152,15 @@ class TestObjCProtocols:
 """
         chunks = parse_objc(content)
 
-        # Protocols might be captured as CLASS, INTERFACE, or BLOCK
-        relevant_chunks = [c for c in chunks
-                          if c.chunk_type in (ChunkType.CLASS, ChunkType.INTERFACE, ChunkType.BLOCK)]
-
-        assert len(relevant_chunks) > 0, "Should capture @protocol declaration"
+        # @protocol is captured as an INTERFACE chunk naming the protocol
+        protocol_chunks = [c for c in chunks if c.chunk_type == ChunkType.INTERFACE]
+        assert protocol_chunks, (
+            "No INTERFACE chunk captured for '@protocol MyProtocol'; "
+            f"chunk types were: {sorted({str(c.chunk_type) for c in chunks})}"
+        )
+        assert "MyProtocol" in protocol_chunks[0].symbol, (
+            f"Expected 'MyProtocol' in symbol, got: {protocol_chunks[0].symbol!r}"
+        )
 
 
 class TestObjCCategories:
@@ -173,10 +177,16 @@ class TestObjCCategories:
 """
         chunks = parse_objc(content)
 
-        # Categories might be captured as CLASS or BLOCK
-        relevant_chunks = [c for c in chunks if c.chunk_type in (ChunkType.CLASS, ChunkType.BLOCK)]
-
-        assert len(relevant_chunks) > 0, "Should capture category interface"
+        # The category interface is captured as a CLASS chunk whose code
+        # carries the category name 'Utilities' from the @interface line.
+        category_chunks = [
+            c for c in chunks
+            if c.chunk_type == ChunkType.CLASS and "Utilities" in c.code
+        ]
+        assert category_chunks, (
+            "Category name 'Utilities' not captured in a CLASS chunk; "
+            f"chunks were: {[(c.chunk_type, c.symbol, c.code) for c in chunks]}"
+        )
 
     def test_captures_category_implementation(self):
         """Test that category implementations are captured."""
@@ -191,7 +201,12 @@ class TestObjCCategories:
 """
         chunks = parse_objc(content)
 
-        assert len(chunks) > 0, "Should capture category implementation"
+        # Should capture the method defined in the category implementation
+        method_chunks = [c for c in chunks if c.chunk_type == ChunkType.METHOD]
+        symbols = sorted(c.symbol for c in chunks)
+        assert any(c.symbol == "-utilityMethod" for c in method_chunks), (
+            f"Expected a METHOD chunk named '-utilityMethod', got: {symbols}"
+        )
 
 
 class TestObjCProperties:
@@ -214,15 +229,79 @@ class TestObjCProperties:
         property_chunks = [c for c in chunks
                           if c.chunk_type in (ChunkType.PROPERTY, ChunkType.FIELD)]
 
-        # At minimum, the interface should be captured
-        assert len(chunks) > 0, "Should capture interface with properties"
+        assert property_chunks, (
+            "@property declarations not captured; chunk types were: "
+            f"{sorted({str(c.chunk_type) for c in chunks})}"
+        )
+
+
+class TestObjCPropertyNames:
+    """A @property chunk carries the declared name and its attributes."""
+
+    @pytest.mark.parametrize(
+        ("declaration", "name", "attributes"),
+        [
+            (
+                "@property (nonatomic, copy) NSString *title;",
+                "title",
+                ["nonatomic", "copy"],
+            ),
+            ("@property BOOL done;", "done", None),
+            (
+                "@property (nonatomic, copy) void (^onDone)(BOOL success);",
+                "onDone",
+                ["nonatomic", "copy"],
+            ),
+            ("@property (weak) id<Delegate> delegate;", "delegate", ["weak"]),
+            ("@property (strong) NSArray<NSString *> *items;", "items", ["strong"]),
+            (
+                "@property (getter=isOn) BOOL on;",
+                "on",
+                ["getter=isOn"],
+            ),
+            ("@property CGFloat width, height;", "width, height", None),
+        ],
+    )
+    def test_property_name_and_attributes(self, declaration, name, attributes):
+        code = f"@interface Task : NSObject\n{declaration}\n@end\n"
+
+        chunks = parse_objc(code)
+
+        props = [c for c in chunks if c.chunk_type == ChunkType.PROPERTY]
+        assert [c.symbol for c in props] == [name]
+        assert (props[0].metadata or {}).get("attributes") == attributes
 
 
 class TestObjCComments:
     """Test parsing of Objective-C comments."""
 
     def test_captures_single_line_comments(self):
-        """Test that single-line comments // are captured."""
+        """Test that single-line comments // are captured as COMMENT chunks."""
+        # A blank line keeps the comment out of the following declaration; a
+        # comment directly above a declaration is merged into that chunk (see
+        # test_adjacent_comment_stays_with_declaration).
+        content = """
+// This is a comment
+
+@interface MyClass : NSObject
+@end
+"""
+        chunks = parse_objc(content)
+
+        comment_chunks = [c for c in chunks if c.chunk_type == ChunkType.COMMENT]
+        assert len(comment_chunks) == 1, (
+            "Expected one COMMENT chunk, got: "
+            f"{[(c.chunk_type, c.code) for c in chunks]}"
+        )
+        comment = comment_chunks[0]
+        assert comment.code == "// This is a comment"
+        assert comment.metadata["comment_type"] == "line"
+        assert comment.start_line == 2
+        class_symbols = [c.symbol for c in chunks if c.chunk_type == ChunkType.CLASS]
+        assert class_symbols == ["MyClass"]
+
+    def test_adjacent_comment_stays_with_declaration(self):
+        """A comment directly above a declaration stays in that declaration's chunk."""
         content = """
 // This is a comment
 @interface MyClass : NSObject
@@ -230,24 +309,35 @@ class TestObjCComments:
 """
         chunks = parse_objc(content)
 
-        comment_chunks = [c for c in chunks if c.chunk_type == ChunkType.COMMENT]
-
-        # Comments may or may not be captured depending on cAST configuration
-        # Just ensure parsing doesn't fail
-        assert len(chunks) > 0, "Should parse file with comments"
+        assert [c.chunk_type for c in chunks] == [ChunkType.CLASS], (
+            "Expected a single CLASS chunk, got: "
+            f"{[(c.chunk_type, c.code) for c in chunks]}"
+        )
+        assert chunks[0].symbol == "MyClass"
+        assert chunks[0].code.startswith("// This is a comment\n@interface MyClass")
 
     def test_captures_block_comments(self):
-        """Test that block comments /* */ are captured."""
+        """Test that block comments /* */ are captured as COMMENT chunks."""
         content = """
 /* This is a
    block comment */
+
 @interface MyClass : NSObject
 @end
 """
         chunks = parse_objc(content)
 
-        # Just ensure parsing doesn't fail
-        assert len(chunks) > 0, "Should parse file with block comments"
+        comment_chunks = [c for c in chunks if c.chunk_type == ChunkType.COMMENT]
+        assert len(comment_chunks) == 1, (
+            "Expected one COMMENT chunk, got: "
+            f"{[(c.chunk_type, c.code) for c in chunks]}"
+        )
+        comment = comment_chunks[0]
+        assert comment.code == "/* This is a\n   block comment */"
+        assert comment.metadata["comment_type"] == "block"
+        assert (comment.start_line, comment.end_line) == (2, 3)
+        class_symbols = [c.symbol for c in chunks if c.chunk_type == ChunkType.CLASS]
+        assert class_symbols == ["MyClass"]
 
 
 class TestObjCBlocks:
@@ -289,8 +379,17 @@ class TestObjCBlocks:
 """
         chunks = parse_objc(content)
 
-        # Should capture the class and method with block parameter
-        assert len(chunks) > 0, "Should parse file with blocks"
+        # Should capture the block property and the method with a block parameter
+        property_chunks = [c for c in chunks if c.chunk_type == ChunkType.PROPERTY]
+        assert any("completionBlock" in c.code for c in property_chunks), (
+            "completionBlock property not captured; property code was: "
+            f"{[c.code for c in property_chunks]}"
+        )
+        method_chunks = [c for c in chunks if c.chunk_type == ChunkType.METHOD]
+        assert any("performWithBlock" in c.symbol for c in method_chunks), (
+            "performWithBlock method not captured; methods were: "
+            f"{sorted(c.symbol for c in method_chunks)}"
+        )
 
 
 class TestObjCModernLiterals:
@@ -321,8 +420,95 @@ class TestObjCModernLiterals:
 """
         chunks = parse_objc(content)
 
-        # Should parse without errors
-        assert len(chunks) > 0, "Should parse file with modern literals"
+        # Should capture the method and preserve its modern literal syntax
+        method_chunks = [c for c in chunks if c.chunk_type == ChunkType.METHOD]
+        symbols = sorted(c.symbol for c in chunks)
+        assert any(c.symbol == "-useLiterals" for c in method_chunks), (
+            f"Expected a METHOD chunk named '-useLiterals', got: {symbols}"
+        )
+        assert any('@[@"one"' in c.code for c in chunks), (
+            "array literal not preserved in any chunk; codes were: "
+            f"{[c.code for c in chunks]}"
+        )
+
+
+class TestObjCImportsAndCCode:
+    """Imports and C code of an Objective-C file are indexed like the classes."""
+
+    def test_imports_and_c_definitions(self):
+        code = """\
+#import "Session.h"
+#import <Foundation/Foundation.h>
+@import UIKit;
+
+typedef void (^SessionHandler)(NSError *error);
+
+struct Point3 {
+    float x, y, z;
+};
+
+static NSString *const kSessionName = @"session";
+
+@implementation Session
+
+static void LogSession(void) {
+    NSLog(@"session");
+}
+
+- (void)start {
+    int local = 2;
+    LogSession();
+}
+
+@end
+
+static NSString *SessionDescription(int state) {
+    return [NSString stringWithFormat:@"state %d", state];
+}
+"""
+        observed = {(c.chunk_type, c.symbol, int(c.start_line)) for c in parse_objc(code)}
+
+        assert observed == {
+            (
+                ChunkType.IMPORT,
+                "import_Session.h_import_Foundation.h_import_UIKit",
+                1,
+            ),
+            (ChunkType.TYPE_ALIAS, "SessionHandler", 5),
+            (ChunkType.CLASS, "Point3", 7),
+            (ChunkType.VARIABLE, "kSessionName", 11),
+            (ChunkType.FUNCTION, "LogSession", 15),
+            (ChunkType.METHOD, "-start", 19),
+            (ChunkType.FUNCTION, "SessionDescription", 26),
+        }
+
+    @pytest.mark.parametrize(
+        ("head", "tail", "name"),
+        [
+            ("typedef NS_ENUM(NSInteger, State)", "", "State"),
+            ("typedef NS_ENUM (unsigned int, State)", "", "State"),
+            ("typedef NS_OPTIONS(NSUInteger, State)", "", "State"),
+            ("typedef NS_CLOSED_ENUM(NSInteger, State)", "", "State"),
+            ("typedef CF_ENUM(CFIndex, State)", "", "State"),
+            ("typedef NS_ERROR_ENUM(StateDomain, State)", "", "State"),
+            ("typedef NS_ERROR_ENUM(NSInteger, StateDomain, State)", "", "State"),
+            ("typedef NS_ENUM(NSInteger, State)", " API_AVAILABLE(ios(13.0))", "State"),
+            ("typedef NS_ENUM(NSInteger)", " State", "State"),
+            ("NS_ENUM(NSInteger)", "", None),
+        ],
+    )
+    def test_enum_macro_does_not_hide_the_code_after_it(self, head, tail, name):
+        enum = f"{head} {{\n    StateIdle = 0,\n    StateOn,\n}}{tail};"
+        code = f"{enum}\n\nstatic int activeSessions;\n\nvoid run(void) {{\n}}\n"
+
+        chunks = parse_objc(code)
+
+        by_symbol = {c.symbol: c for c in chunks}
+        # An enum without a name has no chunk, as in C
+        assert set(by_symbol) == {"activeSessions", "run"} | ({name} if name else set())
+        if name:
+            # The chunk has the text of the file, not what the parser was shown
+            assert by_symbol[name].code.startswith(f"{head} {{\n    StateIdle = 0,")
 
 
 class TestObjCPropertySynthesis:
@@ -366,6 +552,16 @@ class TestObjCPropertySynthesis:
         # Should parse without errors
         assert len(chunks) > 0, "Should parse file with @synthesize"
 
+        synth = [c for c in chunks if "@synthesize name = _name;" in c.code]
+        assert synth, f"@synthesize not captured; chunks: {[c.code for c in chunks]}"
+        assert synth[0].chunk_type == ChunkType.PROPERTY
+        assert synth[0].metadata["directive"] == "synthesize"
+        assert synth[0].metadata["properties"] == ["name"]
+        age = [c for c in chunks if c.metadata.get("properties") == ["age"]]
+        assert age, f"second @synthesize lost; chunks: {[c.symbol for c in chunks]}"
+        assert age[0].symbol == "@synthesize age"
+        assert age[0].code == "@synthesize age = _age;"
+
     def test_captures_dynamic_properties(self):
         """Test that @dynamic directives are parsed."""
         content = """
@@ -402,6 +598,12 @@ class TestObjCPropertySynthesis:
         # Should parse without errors
         assert len(chunks) > 0, "Should parse file with @dynamic"
 
+        dyn = [c for c in chunks if "@dynamic dynamicProperty;" in c.code]
+        assert dyn, f"@dynamic not captured; chunks: {[c.code for c in chunks]}"
+        assert dyn[0].chunk_type == ChunkType.PROPERTY
+        assert dyn[0].metadata["directive"] == "dynamic"
+        assert dyn[0].metadata["properties"] == ["dynamicProperty"]
+
 
 class TestObjCInstanceVariables:
     """Test parsing of instance variable (ivar) declarations."""
@@ -427,8 +629,16 @@ class TestObjCInstanceVariables:
 """
         chunks = parse_objc(content)
 
-        # Should capture interface with ivars
-        assert len(chunks) > 0, "Should parse interface with ivars"
+        # The interface body, including its private ivar, must survive in the
+        # CLASS chunk for the interface.
+        interface_chunks = [
+            c for c in chunks
+            if c.chunk_type == ChunkType.CLASS and "_privateName" in c.code
+        ]
+        assert interface_chunks, (
+            "Private ivar '_privateName' not captured in a CLASS chunk; "
+            f"chunks were: {[(c.chunk_type, c.symbol, c.code) for c in chunks]}"
+        )
 
     def test_captures_ivars_in_implementation(self):
         """Test that instance variables in implementation extension are parsed."""
@@ -454,6 +664,12 @@ class TestObjCInstanceVariables:
 
         # Should parse implementation with ivars
         assert len(chunks) > 0, "Should parse implementation with ivars"
+
+        ivars = [c for c in chunks if "NSString *_internalState;" in c.code]
+        assert ivars, f"ivars not captured; chunks: {[c.code for c in chunks]}"
+        assert ivars[0].chunk_type == ChunkType.FIELD
+        assert ivars[0].metadata["ivars"] == ["_internalState", "_counter"]
+        assert "NSInteger _counter;" in ivars[0].code
 
 
 class TestObjCClassExtensions:
@@ -493,8 +709,16 @@ class TestObjCClassExtensions:
 """
         chunks = parse_objc(content)
 
-        # Should parse class extension
-        assert len(chunks) > 0, "Should parse class extension"
+        # Should capture the class extension's method and property
+        method_chunks = [c for c in chunks if c.chunk_type == ChunkType.METHOD]
+        symbols = sorted(c.symbol for c in chunks)
+        assert any(c.symbol == "-privateMethod" for c in method_chunks), (
+            f"Expected a METHOD chunk named '-privateMethod', got: {symbols}"
+        )
+        property_chunks = [c for c in chunks if c.chunk_type == ChunkType.PROPERTY]
+        assert any("privateProperty" in c.code for c in property_chunks), (
+            f"Expected a PROPERTY chunk for 'privateProperty', got: {symbols}"
+        )
 
 
 class TestObjCForwardDeclarations:
@@ -544,8 +768,12 @@ class TestObjCForwardDeclarations:
 """
         chunks = parse_objc(content)
 
-        # Should parse file with forward declarations
-        assert len(chunks) > 0, "Should parse file with @class declarations"
+        # Should capture the method declared after the @class forward declarations
+        method_chunks = [c for c in chunks if c.chunk_type == ChunkType.METHOD]
+        symbols = sorted(c.symbol for c in chunks)
+        assert any(c.symbol == "-workWith:" for c in method_chunks), (
+            f"Expected a METHOD chunk named '-workWith:', got: {symbols}"
+        )
 
 
 class TestObjCSymbolNames:
@@ -597,7 +825,7 @@ class TestObjCSymbolNames:
             f"Expected '+classMethod' or 'classMethod' in symbols, got: {sorted(symbols)}"
 
     def test_category_symbols_include_category_name(self):
-        """Test that category symbols include category name in format Class+Category."""
+        """Test that a category's class, category name and method are all captured."""
         content = """
 @interface MyClass (Utilities)
 
@@ -628,11 +856,18 @@ class TestObjCSymbolNames:
 """
         chunks = parse_objc(content)
 
-        # Look for category-related symbols
-        # Category names might appear in class chunks or have special formatting
-        relevant_chunks = [c for c in chunks if "MyClass" in c.symbol or "Utilities" in c.symbol or "utility" in c.symbol.lower()]
-        assert len(relevant_chunks) > 0, \
-            f"Expected category-related chunks, got: {[c.symbol for c in chunks]}"
+        class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
+        assert [c.symbol for c in class_chunks] == ["MyClass"], (
+            "Expected the category interface as CLASS 'MyClass', got: "
+            f"{[c.symbol for c in chunks]}"
+        )
+        assert class_chunks[0].metadata["declaration_type"] == "interface"
+        assert class_chunks[0].code.startswith("@interface MyClass (Utilities)")
+
+        method_chunks = [c for c in chunks if c.chunk_type == ChunkType.METHOD]
+        assert [c.symbol for c in method_chunks] == ["-utilityMethod"], (
+            f"Expected the category method, got: {[c.symbol for c in chunks]}"
+        )
 
     def test_protocol_symbols_include_prefix(self):
         """Test that protocol symbols include @protocol prefix or are clearly identifiable."""
@@ -648,12 +883,18 @@ class TestObjCSymbolNames:
 @end
 """
         chunks = parse_objc(content)
-        symbols = {c.symbol for c in chunks}
 
-        # Protocol should be captured with identifiable name
-        protocol_related = [s for s in symbols if "MyProtocol" in s or "Protocol" in s or "protocol" in s.lower()]
-        assert len(protocol_related) > 0 or "MyProtocol" in symbols, \
-            f"Expected protocol-related symbol, got: {sorted(symbols)}"
+        protocol_chunks = [c for c in chunks if c.chunk_type == ChunkType.INTERFACE]
+        assert [c.symbol for c in protocol_chunks] == ["@protocol MyProtocol"], (
+            "Expected one INTERFACE chunk '@protocol MyProtocol', got: "
+            f"{[(c.chunk_type, c.symbol) for c in chunks]}"
+        )
+        protocol = protocol_chunks[0]
+        assert protocol.metadata["protocol"] is True
+        assert protocol.metadata["kind"] == "interface"
+        assert protocol.code.startswith("@protocol MyProtocol <NSObject>")
+        assert "- (void)requiredMethod;" in protocol.code
+        assert "- (void)optionalMethod;" in protocol.code
 
 
 class TestObjCMetadata:
@@ -702,8 +943,19 @@ class TestObjCMetadata:
         # Check for methods with metadata
         method_chunks = [c for c in chunks if "Method" in c.symbol or "method" in c.symbol.lower()]
 
-        # At least should have parsed the implementation
-        assert len(chunks) > 0, "Should extract chunks"
+        assert method_chunks, (
+            "No method chunk captured; symbols were: "
+            f"{sorted(c.symbol for c in chunks)}"
+        )
+        # The instance method must be captured with its '-' scope marker
+        assert any("-" in c.symbol for c in method_chunks), (
+            "instance method ('-') not captured; method symbols were: "
+            f"{sorted(c.symbol for c in method_chunks)}"
+        )
+        assert any("+" in c.symbol for c in method_chunks), (
+            "class method ('+') not captured; method symbols were: "
+            f"{sorted(c.symbol for c in method_chunks)}"
+        )
 
     def test_property_attributes_metadata(self):
         """Test that property attributes metadata is extracted."""
@@ -719,8 +971,16 @@ class TestObjCMetadata:
 """
         chunks = parse_objc(content)
 
-        # Should capture interface with properties
-        assert len(chunks) > 0, "Should parse interface with properties"
+        # Should capture the merged PROPERTY chunk carrying all four declarations
+        property_chunks = [c for c in chunks if c.chunk_type == ChunkType.PROPERTY]
+        assert property_chunks, (
+            "No PROPERTY chunk captured for the four @property declarations; "
+            f"chunk types were: {sorted({str(c.chunk_type) for c in chunks})}"
+        )
+        assert all(
+            name in property_chunks[0].code
+            for name in ("name", "delegate", "identifier", "count")
+        ), f"property declarations missing; code was: {property_chunks[0].code!r}"
 
     def test_protocol_conformance_metadata(self):
         """Test that protocol conformance metadata is extracted."""
@@ -733,9 +993,18 @@ class TestObjCMetadata:
 """
         chunks = parse_objc(content)
 
-        # Should capture interface with protocol conformance
         class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
-        assert len(class_chunks) > 0, "Should find class interface"
+        assert [c.symbol for c in class_chunks] == ["MyClass"], (
+            "Expected one CLASS chunk 'MyClass', got: "
+            f"{[(c.chunk_type, c.symbol) for c in chunks]}"
+        )
+        assert class_chunks[0].code.startswith(
+            "@interface MyClass : NSObject <NSCoding, NSCopying>"
+        )
+        # The mapping does not record the adopted protocols in metadata yet:
+        # `extract_protocols` looks for a `protocol_qualifiers` node, which
+        # tree-sitter-objc does not produce. Tracked separately.
+        assert class_chunks[0].metadata["declaration_type"] == "interface"
 
     def test_superclass_metadata(self):
         """Test that superclass metadata is extracted."""
@@ -748,9 +1017,18 @@ class TestObjCMetadata:
 """
         chunks = parse_objc(content)
 
-        # Should capture interface with superclass
         class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
-        assert len(class_chunks) > 0, "Should find class interface with superclass"
+        assert [c.symbol for c in class_chunks] == ["MySubclass"], (
+            "Expected one CLASS chunk 'MySubclass', got: "
+            f"{[(c.chunk_type, c.symbol) for c in chunks]}"
+        )
+        assert class_chunks[0].code.startswith(
+            "@interface MySubclass : MySuperclass"
+        )
+        # The mapping does not record the superclass in metadata yet:
+        # `extract_superclass` looks for a `superclass` node, which
+        # tree-sitter-objc does not produce. Tracked separately.
+        assert class_chunks[0].metadata["declaration_type"] == "interface"
 
     def test_comment_type_metadata(self):
         """Test that comment type metadata is extracted."""
@@ -764,8 +1042,16 @@ class TestObjCMetadata:
 """
         chunks = parse_objc(content)
 
-        # Should parse file with comments
-        assert len(chunks) > 0, "Should parse file with various comment types"
+        # Should capture the comment and record its type
+        comment_chunks = [c for c in chunks if c.chunk_type == ChunkType.COMMENT]
+        assert comment_chunks, (
+            "No COMMENT chunk captured for '//' / '///' / '/* */'; "
+            f"chunk types were: {sorted({str(c.chunk_type) for c in chunks})}"
+        )
+        metadata = [c.metadata for c in comment_chunks]
+        assert any(c.metadata.get("comment_type") == "line" for c in comment_chunks), (
+            f"comment_type metadata missing; metadata was: {metadata}"
+        )
 
 
 class TestObjCComplexFile:
@@ -810,16 +1096,27 @@ class TestObjCComplexFile:
 """
         chunks = parse_objc(content)
 
-        # Should capture multiple chunks (interface, implementation, methods)
-        assert len(chunks) > 0, "Should parse complete Objective-C file"
-
-        # Check that we got some meaningful chunks
         class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
-        method_chunks = [c for c in chunks if c.chunk_type in (ChunkType.METHOD, ChunkType.FUNCTION)]
+        assert [c.symbol for c in class_chunks] == ["Person"], (
+            "Expected the Person interface as a CLASS chunk, got: "
+            f"{[(c.chunk_type, c.symbol) for c in chunks]}"
+        )
+        assert class_chunks[0].code.startswith("@interface Person : NSObject")
 
-        # Should have at least the class definition
-        assert len(class_chunks) > 0 or len(method_chunks) > 0, \
-            "Should capture class or method chunks from complex file"
+        method_chunks = [c for c in chunks if c.chunk_type == ChunkType.METHOD]
+        assert [c.symbol for c in method_chunks] == ["-initWithName:age:"], (
+            "Expected the two-argument initializer as a METHOD chunk, got: "
+            f"{[c.symbol for c in chunks]}"
+        )
+        assert "self = [super init]" in method_chunks[0].code
+
+        property_chunks = [c for c in chunks if c.chunk_type == ChunkType.PROPERTY]
+        assert len(property_chunks) == 1, (
+            "Expected the two @property lines as one chunk, got: "
+            f"{[c.code for c in property_chunks]}"
+        )
+        assert "NSString *name;" in property_chunks[0].code
+        assert "NSInteger age;" in property_chunks[0].code
 
     def test_objc_realistic_module(self):
         """Test parsing a realistic Objective-C module with multiple advanced features."""
@@ -1120,3 +1417,102 @@ typedef void (^UserCompletionBlock)(BOOL success, NSError *error);
         # Check for various methods
         method_chunks = [c for c in chunks if c.chunk_type in (ChunkType.METHOD, ChunkType.FUNCTION)]
         assert len(method_chunks) >= 3, f"Should find at least 3 methods, found {len(method_chunks)}"
+
+
+class TestObjCHeaderMetadata:
+    """Superclass, protocol and category names from the declaration headers."""
+
+    def test_interface_superclass_and_protocols(self):
+        content = """
+@interface MyClass : NSObject <NSCoding, NSCopying>
+
+- (void)someMethod;
+
+@end
+"""
+        chunks = parse_objc(content)
+        class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
+        assert [c.symbol for c in class_chunks] == ["MyClass"]
+        metadata = class_chunks[0].metadata
+        assert metadata["superclass"] == "NSObject"
+        assert metadata["protocols"] == ["NSCoding", "NSCopying"]
+        assert "category" not in metadata
+
+    def test_interface_superclass_without_protocols(self):
+        content = """
+@interface MySubclass : MySuperclass
+
+- (void)someMethod;
+
+@end
+"""
+        chunks = parse_objc(content)
+        class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
+        assert [c.symbol for c in class_chunks] == ["MySubclass"]
+        metadata = class_chunks[0].metadata
+        assert metadata["superclass"] == "MySuperclass"
+        assert "protocols" not in metadata
+
+    def test_protocol_adopted_protocols(self):
+        content = """
+@protocol MyProtocol <NSObject, NSCopying>
+
+- (void)requiredMethod;
+
+@end
+"""
+        chunks = parse_objc(content)
+        protocol_chunks = [c for c in chunks if c.chunk_type == ChunkType.INTERFACE]
+        assert [c.symbol for c in protocol_chunks] == ["@protocol MyProtocol"]
+        assert protocol_chunks[0].metadata["adopted_protocols"] == [
+            "NSObject",
+            "NSCopying",
+        ]
+
+    def test_category_name_on_interface_and_implementation(self):
+        content = """
+@interface MyClass (Utilities)
+
+- (void)utilityMethod;
+
+@end
+
+
+
+
+
+
+
+
+@implementation MyClass (Utilities)
+
+- (void)utilityMethod {
+    int x = 1;
+    int y = 2;
+    int z = 3;
+    int a = 4;
+    int b = 5;
+    NSLog(@"Utility method %d", x + y + z + a + b);
+}
+
+@end
+"""
+        chunks = parse_objc(content)
+        class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
+        assert [c.symbol for c in class_chunks] == ["MyClass"]
+        assert class_chunks[0].metadata["declaration_type"] == "interface"
+        assert class_chunks[0].metadata["category"] == "Utilities"
+        assert "superclass" not in class_chunks[0].metadata
+
+    def test_class_extension_has_no_category(self):
+        content = """
+@interface MyClass ()
+
+@property (nonatomic, strong) NSString *secret;
+
+@end
+"""
+        chunks = parse_objc(content)
+        class_chunks = [c for c in chunks if c.chunk_type == ChunkType.CLASS]
+        assert [c.symbol for c in class_chunks] == ["MyClass"]
+        assert "category" not in class_chunks[0].metadata

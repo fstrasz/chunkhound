@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -20,6 +20,9 @@ from chunkhound.core.config.config import Config
 from chunkhound.database_factory import create_services
 from chunkhound.mcp_server.base import MCPServerBase
 from chunkhound.mcp_server.status import derive_daemon_status
+from chunkhound.providers.database.serial_database_provider import (
+    SerialDatabaseProvider,
+)
 from chunkhound.services.realtime.service import RealtimeIndexingService
 
 
@@ -72,29 +75,63 @@ def _realtime(server: _Server) -> dict:
     return server._scan_progress_for_tool("daemon_status")["realtime"]
 
 
+class _FakeRustConsumer:
+    """A stand-in native consumer with a mutable status snapshot."""
+
+    def __init__(self, pending: int) -> None:
+        self.snapshot: dict = {
+            "state": "collecting" if pending else "idle",
+            "started": True,
+            "stopped": False,
+            "pending": pending,
+            "pending_changes": pending,
+            "pending_deletes": 0,
+            "pending_folders": 0,
+            "in_flight": 0,
+            "failed": 0,
+            "failed_paths": [],
+            "suppressed_duplicates": 0,
+            "retries": 0,
+            "batches_run": 0,
+            "last_batch_size": 0,
+            "last_batch_duration_seconds": None,
+            "last_batch_outcome": None,
+            "oldest_pending_age_seconds": 1.0 if pending else None,
+            "event_buffer_len": pending,
+            "accepted_events": pending,
+            "dropped_events": 0,
+            "last_error": None,
+            "overflow": {"state": "idle", "burst_count": 0},
+        }
+
+    def status(self) -> dict:
+        return dict(self.snapshot)
+
+    def stop(self) -> bool:
+        return True
+
+
 @pytest.mark.asyncio
 async def test_status_read_reflects_state_since_the_last_publish(
     server_and_service: tuple[_Server, RealtimeIndexingService, Path],
 ) -> None:
     server, service, root = server_and_service
     path = root / "module.py"
-    # A change is queued and published; then nothing processes it.
-    service.event_queue.put_nowait(("modified", path))
+    # A change is pending in the Rust consumer and published; then nothing
+    # processes it.
+    service.rust_consumer = _FakeRustConsumer(pending=1)
     service._handle_queue_result("modified", path, True, None)
     assert server._scan_progress["realtime"]["live_indexing_state"] == "busy"
 
     # Time passes past the stall threshold with no publish.
-    stale = datetime.now(timezone.utc) - timedelta(
-        seconds=service._STALL_THRESHOLD_SECONDS + 30
-    )
+    stale = datetime.now(UTC) - timedelta(seconds=service._STALL_THRESHOLD_SECONDS + 30)
     service._last_accepted_event_at = stale.replace(microsecond=0).isoformat()
     realtime = _realtime(server)
     assert realtime["live_indexing_state"] == "stalled"
     assert realtime["event_queue"]["size"] == 1
 
-    # The queue drains with no publish.
-    service.event_queue.get_nowait()
-    service.event_queue.task_done()
+    # The consumer's backlog drains with no publish.
+    service.rust_consumer = _FakeRustConsumer(pending=0)  # type: ignore[assignment]
     realtime = _realtime(server)
     assert realtime["live_indexing_state"] == "idle"
     assert realtime["event_queue"]["size"] == 0
@@ -127,12 +164,13 @@ async def test_hung_rust_hold_reads_stalled(
     server_and_service: tuple[_Server, RealtimeIndexingService, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A Rust run holding the database without progress reads stalled (TFS 65793).
+    """A Rust run holding the database without progress reads stalled.
 
     The initial scan's hold leaves the backlog empty, which read idle.
     """
     server, service, _root = server_and_service
     provider = service.services.provider
+    assert isinstance(provider, SerialDatabaseProvider)
     provider.set_rust_pipeline_in_progress(True)
     try:
         provider.note_rust_pipeline_progress("write-data")
@@ -162,10 +200,11 @@ async def test_late_main_report_keeps_the_store_step_ceiling(
     """A parse report after the store starts an index build keeps its ceiling.
 
     After a disk-limit trip the store thread starts building indexes while the
-    parse and embed threads can still report their in-flight batch (TFS 65797).
+    parse and embed threads can still report their in-flight batch.
     """
     server, service, _root = server_and_service
     provider = service.services.provider
+    assert isinstance(provider, SerialDatabaseProvider)
     provider.set_rust_pipeline_in_progress(True)
     try:
         provider.note_rust_pipeline_progress("write-index")
@@ -184,10 +223,11 @@ async def test_hold_before_the_store_reports_uses_the_long_ceiling(
     """A hold whose store thread has not reported gets the single-step ceiling.
 
     The store thread opens the database first, which can rebuild missing
-    vector indexes without reporting (TFS 65797).
+    vector indexes without reporting.
     """
     server, service, _root = server_and_service
     provider = service.services.provider
+    assert isinstance(provider, SerialDatabaseProvider)
     provider.set_rust_pipeline_in_progress(True)
     try:
         provider.note_rust_pipeline_progress("parse")

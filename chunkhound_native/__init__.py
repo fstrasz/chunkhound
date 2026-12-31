@@ -1,4 +1,5 @@
 import importlib
+import importlib.machinery
 import sys
 from pathlib import Path
 
@@ -34,7 +35,7 @@ try:
     # inside it: a failure here is a genuine load failure (dlopen/DLL-load,
     # e.g. the bundled DuckDB runtime library missing or unloadable) and gets
     # the diagnostic below. A missing attribute (e.g. a stale build lacking
-    # scan_files) is a different problem and should raise its own plain,
+    # scan_files_with_errors) is a different problem and should raise its own plain,
     # undisguised AttributeError instead of being blamed on DuckDB.
     # importlib.import_module (not `from . import chunkhound_native`) is
     # required here: the bare `from package import name` form resolves via
@@ -43,6 +44,21 @@ try:
     # which would mask a genuinely broken reimport.
     _native_module = importlib.import_module(".chunkhound_native", __name__)
 except ImportError as e:
+    # A source checkout ships only this __init__.py; the compiled extension
+    # appears here after `make dev`. Until then this directory shadows any
+    # installed chunkhound-native wheel on sys.path, so reinstalling the
+    # wheel can't help -- say what's actually going on.
+    if (_PKG_DIR.parent / "Cargo.toml").is_file() and not any(
+        (_PKG_DIR / f"chunkhound_native{suffix}").exists()
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES
+    ):
+        raise ImportError(
+            f"chunkhound_native is being imported from the source tree "
+            f"({_PKG_DIR}), which has no compiled extension yet. It shadows "
+            "any installed chunkhound-native wheel, so reinstalling the wheel "
+            "won't help. Run 'make dev' to build the extension into the "
+            f"source tree (needs Rust, see CONTRIBUTING.md). Loader error: {e}"
+        ) from e
     _bundled = _find_bundled_duckdb_files()
     if not _bundled:
         raise ImportError(
@@ -60,8 +76,23 @@ except ImportError as e:
         "file being blocked/quarantined by antivirus or security software."
     ) from e
 
-scan_files = _native_module.scan_files
+scan_files_with_errors = _native_module.scan_files_with_errors
 IndexingPipeline = _native_module.IndexingPipeline
+delete_paths = _native_module.delete_paths
 PipelineReport = _native_module.PipelineReport
 ParseCallConfig = _native_module.ParseCallConfig
 AnalyticsRecorder = _native_module.AnalyticsRecorder
+IgnoreMatcher = _native_module.IgnoreMatcher
+DatabaseLease = _native_module.DatabaseLease
+InstallLease = _native_module.InstallLease
+acquire_database_lease = _native_module.acquire_database_lease
+acquire_install_lease = _native_module.acquire_install_lease
+DatabaseBusyError = _native_module.DatabaseBusyError
+DatabaseInterruptedError = _native_module.DatabaseInterruptedError
+DatabaseLayoutError = _native_module.DatabaseLayoutError
+DatabaseFilesystemError = _native_module.DatabaseFilesystemError
+PipelineCancellationToken = _native_module.PipelineCancellationToken
+PipelineCancelledError = _native_module.PipelineCancelledError
+RustRealtimeConsumer = _native_module.RustRealtimeConsumer
+DEFAULT_MAX_FILES = getattr(_native_module, "DEFAULT_MAX_FILES", 100)
+DEFAULT_MAX_WAIT_SECONDS = getattr(_native_module, "DEFAULT_MAX_WAIT_SECONDS", 3.0)

@@ -1,5 +1,11 @@
+use crate::cancellation::StopToken;
 use crate::error::DbError;
-use crate::types::{BatchResult, DbFileEntry, DbWriterBatch};
+use crate::types::{BatchResult, DbChunkEntry, DbFileEntry, DbWriterBatch};
+
+/// Smallest legal `DbConfig::insert_batch_size`: one row per INSERT statement.
+/// Delete-only entry points pass this because they never insert chunks; naming
+/// it keeps the value from reading as a single-row-insert loop (AGENTS.md).
+pub(crate) const SINGLE_ROW_INSERT_BATCH_SIZE: usize = 1;
 
 pub mod duckdb_backend;
 pub(crate) use duckdb_backend::check_disk_usage_limit;
@@ -59,6 +65,33 @@ pub trait DbBackend: Send {
     fn read_file_states(&self) -> Result<Vec<DbFileEntry>, DbError> {
         Ok(Vec::new())
     }
+
+    /// Existing chunk rows for the given file ids, ordered per file by
+    /// `(start_line, start_byte)` — the same order Python's
+    /// `_executor_get_chunks_by_file_id` uses, so the chunk-diff match picks
+    /// the same duplicate chunk ids. Deliberately `&self` (no writer
+    /// connection is opened), like `read_file_states`. Default: empty
+    /// (backends without a DuckDB read path treat every chunk as new).
+    fn read_file_chunks(&self, file_ids: &[i64]) -> Result<Vec<DbChunkEntry>, DbError> {
+        let _ = file_ids;
+        Ok(Vec::new())
+    }
+
+    /// Delete the given exact database path keys and every file row at or
+    /// under each POSIX-relative directory prefix, returning the number of
+    /// `files` rows actually removed. Honours `stop` between delete batches so
+    /// a shutdown can abort a large delete instead of blocking the join.
+    fn delete_paths_and_prefixes(
+        &mut self,
+        paths: &[String],
+        prefixes: &[String],
+        stop: &StopToken,
+    ) -> Result<u64, DbError> {
+        let _ = (paths, prefixes, stop);
+        Err(DbError::Other(
+            "delete_paths_and_prefixes is not supported by this backend".into(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +112,17 @@ pub struct DbConfig {
     /// `false` (Python `database.duckdb_vector_index = "none"`) makes
     /// `ensure_all_hnsw_indexes` build nothing, so no HNSW index is created.
     pub hnsw_enabled: bool,
+}
+
+/// Convert a leased canonical target for the String-backed database interface.
+/// Never substitute filename bytes: that would access a different, unleased DB.
+pub(crate) fn database_path_string(target: &std::path::Path) -> Result<String, DbError> {
+    target.to_str().map(str::to_owned).ok_or_else(|| {
+        crate::database_coordination::error::LeaseError::Layout(
+            "native database access requires a UTF-8 canonical target",
+        )
+        .into()
+    })
 }
 
 pub fn create_backend(cfg: DbConfig) -> Box<dyn DbBackend> {

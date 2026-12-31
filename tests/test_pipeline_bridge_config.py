@@ -87,6 +87,7 @@ async def test_fragmentation_threshold_pct_forwarded_as_compaction_ratio(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=True,
@@ -115,6 +116,7 @@ async def test_embedding_configuration_reaches_native_pipeline(
     )
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=False,
@@ -160,6 +162,7 @@ async def test_ssl_verify_stays_on_without_a_custom_base_url(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=False,
@@ -182,6 +185,7 @@ async def test_missing_fragmentation_threshold_pct_defaults_to_30_pct(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=True,
@@ -212,6 +216,7 @@ async def test_explicit_none_fragmentation_threshold_pct_disables_compaction(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=True,
@@ -227,7 +232,7 @@ async def test_explicit_zero_config_file_threshold_disables_gate(
 ) -> None:
     """config_file_size_threshold_kb=0 (explicitly disabling the gate) must
     reach Rust as 0, not silently fall back to the default 20 -- matching
-    the Python path's documented "<= 0 disables the gate" contract.
+    the documented "<= 0 disables the gate" contract.
     """
     from chunkhound import pipeline_bridge
 
@@ -239,6 +244,7 @@ async def test_explicit_zero_config_file_threshold_disables_gate(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=True,
@@ -265,6 +271,7 @@ async def test_explicit_zero_mtime_epsilon_forwarded(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=True,
@@ -293,6 +300,7 @@ async def test_disk_limit_exceeded_report_becomes_structured_error_dict(
 
     result = await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=True,
@@ -319,6 +327,7 @@ async def test_disk_limit_not_exceeded_report_has_no_extra_error(
 
     result = await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=True,
@@ -333,7 +342,7 @@ def test_embed_thread_http_clients_are_closed_with_their_loops() -> None:
 
     Leaving httpx AsyncClients bound to worker loops causes Windows
     Proactor transports to raise 'Event loop is closed' from __del__
-    after a successful `chunkhound index` (Python 3.10).
+    after a successful `chunkhound index` on Windows.
     """
     import asyncio
 
@@ -445,6 +454,7 @@ async def test_embed_callback_uses_caller_config_not_registry(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=False,
@@ -520,6 +530,7 @@ async def test_run_rust_pipeline_closes_its_own_embed_resources_after_run(
 
     await pipeline_bridge.run_rust_pipeline(
         files_to_process=[],
+        cleanup_scope=None,
         db_path=tmp_path,
         project_root=tmp_path,
         skip_embeddings=False,
@@ -569,6 +580,7 @@ async def test_run_rust_pipeline_does_not_touch_a_sibling_runs_embed_cache(
     try:
         await pipeline_bridge.run_rust_pipeline(
             files_to_process=[],
+            cleanup_scope=None,
             db_path=tmp_path,
             project_root=tmp_path,
             skip_embeddings=True,
@@ -582,3 +594,70 @@ async def test_run_rust_pipeline_does_not_touch_a_sibling_runs_embed_cache(
     finally:
         if not sibling_loop.is_closed():
             sibling_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_rust_pipeline_cancellation_propagates_unwrapped(
+    tmp_path: Path, fake_native_pipeline: _FakeNativePipeline
+) -> None:
+    """A cancelled native run surfaces as-is, not wrapped in RustPipelineError.
+
+    The opt-in realtime consumer maps this exception name to its "cancelled"
+    outcome, so the bridge must let it through unchanged.
+    """
+    from chunkhound import pipeline_bridge
+
+    class PipelineCancelledError(Exception):
+        pass
+
+    fake_native_pipeline.instance.run.side_effect = PipelineCancelledError("stopped")
+
+    with pytest.raises(PipelineCancelledError):
+        await pipeline_bridge.run_rust_pipeline(
+            files_to_process=[],
+            cleanup_scope=None,
+            db_path=tmp_path,
+            project_root=tmp_path,
+            skip_embeddings=True,
+            config=SimpleNamespace(
+                database=SimpleNamespace(), indexing=SimpleNamespace(), embedding=None
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_token_only_forwarded_when_given(
+    tmp_path: Path, fake_native_pipeline: _FakeNativePipeline
+) -> None:
+    """Bulk callers omit the keyword; the realtime consumer forwards it."""
+    from chunkhound import pipeline_bridge
+
+    config = SimpleNamespace(
+        database=SimpleNamespace(), indexing=SimpleNamespace(), embedding=None
+    )
+    await pipeline_bridge.run_rust_pipeline(
+        files_to_process=[],
+        cleanup_scope=None,
+        db_path=tmp_path,
+        project_root=tmp_path,
+        skip_embeddings=True,
+        config=config,
+    )
+    assert (
+        "cancellation_token" not in fake_native_pipeline.instance.run.call_args.kwargs
+    )
+
+    token = object()
+    await pipeline_bridge.run_rust_pipeline(
+        files_to_process=[],
+        cleanup_scope=None,
+        db_path=tmp_path,
+        project_root=tmp_path,
+        skip_embeddings=True,
+        config=config,
+        cancellation_token=token,
+    )
+    assert (
+        fake_native_pipeline.instance.run.call_args.kwargs["cancellation_token"]
+        is token
+    )

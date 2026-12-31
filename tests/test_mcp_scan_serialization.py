@@ -144,7 +144,10 @@ class TestScanLockSerialization:
         process_calls: list[str] = []  # tracks which triggers were executed
 
         async def monitored_process(
-            target_path: Path, *, no_embeddings: bool = False  # noqa: ARG001
+            target_path: Path,  # noqa: ARG001
+            *,
+            no_embeddings: bool = False,  # noqa: ARG001
+            check_missing_embeddings: bool = False,  # noqa: ARG001
         ) -> MagicMock:
             trigger = _current_trigger  # captured from outer scope
             process_calls.append(trigger)
@@ -207,7 +210,10 @@ class TestScanLockSerialization:
     ) -> None:
         """A scan that raises must clear ``is_scanning`` and record the error."""
         async def failing_process(
-            target_path: Path, *, no_embeddings: bool = False  # noqa: ARG001
+            target_path: Path,  # noqa: ARG001
+            *,
+            no_embeddings: bool = False,  # noqa: ARG001
+            check_missing_embeddings: bool = False,  # noqa: ARG001
         ) -> MagicMock:
             raise RuntimeError("Simulated scan failure")
 
@@ -278,10 +284,10 @@ class TestScanLockSerialization:
 
     @pytest.mark.asyncio
     async def test_initial_scan_lost_to_a_dead_worker_is_retried_until_ready(
-        self, server: _TestableMCPServer,
+        self, server: _TestableMCPServer, tmp_path: Path
     ) -> None:
         """A transient initial-scan failure is retried, and the retry makes the
-        index query-ready (TFS 65866)."""
+        index query-ready."""
         server._INITIAL_SCAN_RETRY_DELAYS_SECONDS = (0.0, 0.0)
         service = MagicMock(
             process_directory=AsyncMock(
@@ -295,19 +301,23 @@ class TestScanLockSerialization:
             "chunkhound.mcp_server.base.DirectoryIndexingService",
             return_value=service,
         ):
-            await server._run_initial_scan_with_retry(server._scan_target_path)
+            await server._run_initial_scan_with_retry(tmp_path)
 
         status = derive_daemon_status(server._scan_progress)
         assert service.process_directory.await_count == 2
+        # The failed run may have committed files without embeddings, and the
+        # retry skips them as unchanged, so the retry must ask for that pass.
+        retry = service.process_directory.await_args
+        assert retry.kwargs["check_missing_embeddings"] is True
         assert status["query_ready"] is True
         assert status["scan_progress"]["scan_error"] is None
 
     @pytest.mark.asyncio
     async def test_initial_scan_retries_are_bounded_and_only_for_transient_failures(
-        self, server: _TestableMCPServer,
+        self, server: _TestableMCPServer, tmp_path: Path
     ) -> None:
         """Every attempt failing transiently ends degraded after the last retry;
-        a non-transient failure is not retried at all (TFS 65866)."""
+        a non-transient failure is not retried at all."""
         server._INITIAL_SCAN_RETRY_DELAYS_SECONDS = (0.0, 0.0)
         always_transient = MagicMock(
             process_directory=AsyncMock(
@@ -319,7 +329,7 @@ class TestScanLockSerialization:
             return_value=always_transient,
         ):
             with pytest.raises(DirectoryIndexingError):
-                await server._run_initial_scan_with_retry(server._scan_target_path)
+                await server._run_initial_scan_with_retry(tmp_path)
 
         status = derive_daemon_status(server._scan_progress)
         assert always_transient.process_directory.await_count == 3
@@ -339,7 +349,7 @@ class TestScanLockSerialization:
             return_value=permanent,
         ):
             with pytest.raises(DirectoryIndexingError):
-                await server._run_initial_scan_with_retry(server._scan_target_path)
+                await server._run_initial_scan_with_retry(tmp_path)
         assert permanent.process_directory.await_count == 1
 
     @pytest.mark.asyncio

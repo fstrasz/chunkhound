@@ -357,7 +357,12 @@ class WatchmanRealtimeAdapter:
         file_path: Path,
         path_filter: RealtimePathFilter,
     ) -> bool:
-        if event_type in {"dir_created", "dir_deleted"}:
+        if event_type == "dir_created":
+            # As in the watchdog handler, an excluded directory is never
+            # walked. The path is the directory where it sits under the
+            # requested root, with links unresolved.
+            return not path_filter.excludes_directory(file_path)
+        if event_type == "dir_deleted":
             return True
         return path_filter.should_index(file_path)
 
@@ -429,21 +434,6 @@ class WatchmanRealtimeAdapter:
         logger.warning(warning)
         self._context.record_translation_error()
         self._context.set_warning(warning)
-
-    def _record_translation_issue(
-        self,
-        payload: dict[str, object] | None,
-        message: str,
-    ) -> None:
-        if payload is None:
-            self._warn_translation_issue(message)
-            return
-        self._record_translation_loss_of_sync(
-            "translation_failure",
-            payload,
-            message,
-            failure_kind="translation_issue",
-        )
 
     def _record_translation_loss_of_sync(
         self,

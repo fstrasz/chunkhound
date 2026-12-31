@@ -17,12 +17,38 @@ from loguru import logger
 
 from chunkhound.core.types.common import Language
 
+from ._shared.c_declarators import (
+    FILE_SCOPE_DECLARATIONS,
+    LOCAL_CONSTANTS,
+    declared_names,
+    definition_kind,
+)
 from .base import MAX_CONSTANT_VALUE_LENGTH, BaseMapping
 
 if TYPE_CHECKING:
     from chunkhound.parsers.universal_engine import UniversalConcept
 
 from tree_sitter import Node as TSNode
+
+# typedef NS_ENUM(NSInteger, Name) { and the same with NS_OPTIONS, NS_CLOSED_ENUM,
+# CF_ENUM, ... The name is the last argument. Without one, the enum has no name.
+_ENUM_MACRO_RE = re.compile(
+    r"(?P<typedef>\btypedef\s+)?\b(?:NS|CF)_(?:\w+_)?(?:ENUM|OPTIONS)\s*"
+    r"\((?:[\w\s]+,)*(?P<last>[\w\s]+)\)(?=\s*\{)",
+    re.ASCII,
+)
+
+
+def _enum_macro_to_enum(match: re.Match[str]) -> str:
+    """Rewrite the macro to ``enum Name``, with every character in its place."""
+    text = match.group()
+    typedef = match.group("typedef") or ""
+    blank = re.sub(r"\S", " ", text)
+    last = match.start("last") - match.start()
+    if "," not in text:
+        # typedef NS_ENUM(NSInteger) { ... } Name;
+        return typedef + "enum" + blank[len(typedef) + len("enum") :]
+    return "enum" + blank[len("enum") : last] + match.group("last") + " "
 
 
 class ObjCMapping(BaseMapping):
@@ -31,6 +57,14 @@ class ObjCMapping(BaseMapping):
     def __init__(self) -> None:
         """Initialize Objective-C mapping."""
         super().__init__(Language.OBJC)
+
+    def preprocess_for_ast(self, content: str) -> str:
+        """Show the parser NS_ENUM and similar macros as a plain enum.
+
+        The grammar doesn't know these macros and reads the code after them as
+        part of the enum's block.
+        """
+        return _ENUM_MACRO_RE.sub(_enum_macro_to_enum, content)
 
     def get_function_query(self) -> str:
         """Get tree-sitter query pattern for Objective-C method definitions.
@@ -231,15 +265,14 @@ class ObjCMapping(BaseMapping):
         attributes: list[str] = []
 
         try:
-            # Find property_attributes node
-            attrs_node = self.find_child_by_type(node, "property_attributes")
+            attrs_node = self.find_child_by_type(
+                node, "property_attributes_declaration"
+            )
             if attrs_node:
-                attr_text = self.get_node_text(attrs_node, source).strip()
-                # Remove parentheses and split by comma
-                attr_text = attr_text.strip("()")
-                if attr_text:
-                    # Split by comma and clean up each attribute
-                    attributes = [attr.strip() for attr in attr_text.split(",")]
+                for attr in self.find_children_by_type(
+                    attrs_node, "property_attribute"
+                ):
+                    attributes.append(self.get_node_text(attr, source).strip())
 
         except Exception as e:
             logger.error(f"Failed to extract property attributes: {e}")
@@ -248,6 +281,10 @@ class ObjCMapping(BaseMapping):
 
     def extract_superclass(self, node: TSNode | None, source: str) -> str | None:
         """Extract superclass name from an Objective-C class interface.
+
+        tree-sitter-objc has no ``superclass`` node: ``@interface Sub : Super``
+        is ``identifier`` ``:`` ``identifier`` directly under ``class_interface``,
+        so the superclass is the identifier that follows the ``:`` token.
 
         Args:
             node: Tree-sitter class interface node
@@ -260,28 +297,58 @@ class ObjCMapping(BaseMapping):
             return None
 
         try:
-            # Look for superclass specification (: ClassName)
-            superclass_node = self.find_child_by_type(node, "superclass")
-            if superclass_node:
-                # Get the identifier from the superclass node
-                identifier = self.find_child_by_type(superclass_node, "identifier")
-                if identifier:
-                    return self.get_node_text(identifier, source).strip()
+            children = list(node.children)
+            for i, child in enumerate(children[:-1]):
+                if child.type == ":" and children[i + 1].type == "identifier":
+                    return self.get_node_text(children[i + 1], source).strip()
 
         except Exception as e:
             logger.error(f"Failed to extract superclass: {e}")
 
         return None
 
-    def extract_protocols(self, node: TSNode | None, source: str) -> list[str]:
-        """Extract protocol names that a class conforms to.
+    def extract_category(self, node: TSNode | None, source: str) -> str | None:
+        """Extract the category name from ``@interface Class (Category)`` or
+        ``@implementation Class (Category)``.
+
+        The grammar puts the parenthesised name directly under the class node
+        as ``(`` ``identifier`` ``)``.
 
         Args:
-            node: Tree-sitter class interface node
+            node: Tree-sitter class interface or implementation node
             source: Source code string
 
         Returns:
-            List of protocol names
+            Category name, or None for a plain class or a class extension ``()``
+        """
+        if node is None or node.type not in ("class_interface", "class_implementation"):
+            return None
+
+        try:
+            children = list(node.children)
+            for i, child in enumerate(children[:-1]):
+                if child.type == "(" and children[i + 1].type == "identifier":
+                    return self.get_node_text(children[i + 1], source).strip()
+
+        except Exception as e:
+            logger.error(f"Failed to extract category: {e}")
+
+        return None
+
+    def extract_protocols(self, node: TSNode | None, source: str) -> list[str]:
+        """Extract protocol names that a class conforms to or a protocol adopts.
+
+        In tree-sitter-objc the ``<A, B>`` list is a ``parameterized_arguments``
+        node holding ``type_name`` children on a ``class_interface``, and a
+        ``protocol_reference_list`` node holding ``identifier`` children on a
+        ``protocol_declaration``.
+
+        Args:
+            node: Tree-sitter class interface or protocol declaration node
+            source: Source code string
+
+        Returns:
+            List of protocol names, in source order
         """
         if node is None:
             return []
@@ -289,16 +356,15 @@ class ObjCMapping(BaseMapping):
         protocols: list[str] = []
 
         try:
-            # Look for protocol_qualifiers
-            protocol_quals = self.find_child_by_type(node, "protocol_qualifiers")
-            if protocol_quals:
-                # Extract identifiers from protocol qualifiers
-                for identifier in self.find_children_by_type(
-                    protocol_quals, "identifier"
-                ):
-                    protocol_name = self.get_node_text(identifier, source).strip()
-                    if protocol_name:
-                        protocols.append(protocol_name)
+            list_node = self.find_child_by_type(
+                node, "parameterized_arguments"
+            ) or self.find_child_by_type(node, "protocol_reference_list")
+            if list_node:
+                for child in list_node.children:
+                    if child.type in ("type_name", "identifier"):
+                        protocol_name = self.get_node_text(child, source).strip()
+                        if protocol_name:
+                            protocols.append(protocol_name)
 
         except Exception as e:
             logger.error(f"Failed to extract protocols: {e}")
@@ -379,7 +445,7 @@ class ObjCMapping(BaseMapping):
             return None
 
         if concept == UniversalConcept.DEFINITION:
-            return """
+            return f"""
             (class_interface) @definition
 
             (protocol_declaration) @definition
@@ -388,15 +454,25 @@ class ObjCMapping(BaseMapping):
 
             (property_declaration) @definition
 
+            ; Brace ivars of @implementation, @synthesize / @dynamic directives
+            (class_implementation (instance_variables) @definition)
+
+            (property_implementation) @definition
+
             ; Capture #define macros at any scope
             ; Note: Tree-sitter queries search entire tree by default (top-level, function-scoped, nested blocks)
             (preproc_def) @definition
 
-            ; Capture const declarations at any scope
-            ; This pattern matches declarations at ALL nesting levels (top-level, methods, nested blocks, etc.)
-            (declaration
-                (type_qualifier)
-            ) @definition
+            (preproc_function_def) @definition
+
+            ; C code, which is often mixed with the classes
+            (function_definition) @definition
+            (type_definition) @definition
+            (struct_specifier name: (_) body: (_)) @definition
+            (union_specifier name: (_) body: (_)) @definition
+            (enum_specifier name: (_) body: (_)) @definition
+            (implementation_definition (declaration) @definition)
+            {FILE_SCOPE_DECLARATIONS}{LOCAL_CONSTANTS}
             """
 
         elif concept == UniversalConcept.COMMENT:
@@ -404,13 +480,54 @@ class ObjCMapping(BaseMapping):
             (comment) @definition
             """
 
-        # IMPORT not supported by tree-sitter-objc grammar
-        # elif concept == UniversalConcept.IMPORT:
-        #     return """
-        #     (preproc_import) @definition
-        #     """
+        elif concept == UniversalConcept.IMPORT:
+            # The grammar reads #import as a preproc_include
+            return """
+            (preproc_include path: (_) @import_path) @definition
+
+            (module_import path: (_) @import_path) @definition
+            """
 
         return None
+
+    def _declared_names(self, node: TSNode, source: str) -> list[str]:
+        """Names declared in an @implementation brace ivar block or a @property.
+
+        Grammar: each declared name has its own ``struct_declarator`` (so
+        ``int _a, *_b;`` has two) and may sit inside pointer, array, function
+        or block-pointer declarators under it.
+        """
+        names: list[str] = []
+        for declarator in self.walk_tree(node):
+            if declarator and declarator.type == "struct_declarator":
+                # Assumes the declared name is the first identifier in source
+                # order: parameter names of a function or block pointer, as in
+                # ``NSString *(^blk)(int x);``, come after it.
+                ident = next(
+                    (n for n in self.walk_tree(declarator) if n.type == "identifier"),
+                    None,
+                )
+                if ident:
+                    names.append(self.get_node_text(ident, source).strip())
+        return names
+
+    def _property_impl_names(self, node: TSNode, source: str) -> list[str]:
+        """Property names of a @synthesize / @dynamic directive (not backing ivars).
+
+        Grammar: ``property_implementation`` has flat children, the keyword,
+        then ``identifier`` nodes split by ``,``; an identifier after ``=`` is
+        the backing ivar of the property before it.
+        """
+        names: list[str] = []
+        after_equals = False
+        for child in node.children:
+            if child.type == "=":
+                after_equals = True
+            elif child.type == ",":
+                after_equals = False
+            elif child.type == "identifier" and not after_equals:
+                names.append(self.get_node_text(child, source).strip())
+        return names
 
     def extract_name(
         self, concept: "UniversalConcept", captures: dict[str, TSNode], content: bytes
@@ -456,10 +573,30 @@ class ObjCMapping(BaseMapping):
 
                 # For property declarations
                 elif def_node.type == "property_declaration":
-                    # Find property name identifier
-                    name_node = self.find_child_by_type(def_node, "identifier")
-                    if name_node:
-                        return self.get_node_text(name_node, source).strip()
+                    names = self._declared_names(def_node, source)
+                    if names:
+                        return ", ".join(names)
+
+                # For @implementation brace ivars
+                elif def_node.type == "instance_variables":
+                    names = self._declared_names(def_node, source)
+                    return "ivars " + ", ".join(names) if names else "ivars"
+
+                # For @synthesize / @dynamic directives
+                elif def_node.type == "property_implementation":
+                    keyword = def_node.children[0].type
+                    names = self._property_impl_names(def_node, source)
+                    return f"{keyword} {', '.join(names)}".strip()
+
+                name_node = def_node.child_by_field_name("name")
+                if name_node:
+                    return self.get_node_text(name_node, source).strip()
+                if names := declared_names(def_node):
+                    return ", ".join(names)
+                # enum State { ... } API_AVAILABLE(ios(13.0)); declares no variable
+                declared = def_node.child_by_field_name("type")
+                if declared and (name_node := declared.child_by_field_name("name")):
+                    return self.get_node_text(name_node, source).strip()
 
             return "unnamed_definition"
 
@@ -470,7 +607,12 @@ class ObjCMapping(BaseMapping):
                 return f"comment_line_{line}"
             return "unnamed_comment"
 
-        # IMPORT concept not supported (get_query_for_concept returns None)
+        elif concept == UniversalConcept.IMPORT:
+            if "import_path" in captures:
+                # Short, as the names of merged imports are joined
+                path = self.get_node_text(captures["import_path"], source)
+                return "import_" + path.strip().strip('<>"').rsplit("/", 1)[-1]
+            return "unnamed_import"
 
         return "unnamed"
 
@@ -491,6 +633,12 @@ class ObjCMapping(BaseMapping):
 
         if "definition" in captures:
             node = captures["definition"]
+            owner = node.parent
+            if node.type == "instance_variables" and owner is not None:
+                # Keep the ``@implementation Name`` header when it shares the
+                # brace's line, so the chunk's line range still matches.
+                if owner.start_point[0] == node.start_point[0]:
+                    return content[owner.start_byte : node.end_byte].decode("utf-8")
             return self.get_node_text(node, source)
         elif captures:
             # Use the first available capture
@@ -562,10 +710,20 @@ class ObjCMapping(BaseMapping):
                     if protocols:
                         metadata["protocols"] = protocols
 
+                    # Extract category name (@interface Class (Category))
+                    category = self.extract_category(def_node, source)
+                    if category:
+                        metadata["category"] = category
+
                 # For class implementation
                 elif def_node.type == "class_implementation":
                     metadata["kind"] = "class"
                     metadata["declaration_type"] = "implementation"
+
+                    # Extract category name (@implementation Class (Category))
+                    category = self.extract_category(def_node, source)
+                    if category:
+                        metadata["category"] = category
 
                 # For protocol declaration
                 elif def_node.type == "protocol_declaration":
@@ -587,6 +745,27 @@ class ObjCMapping(BaseMapping):
                     if attributes:
                         metadata["attributes"] = attributes
 
+                # For @implementation brace ivars
+                elif def_node.type == "instance_variables":
+                    metadata["kind"] = "field"
+                    metadata["ivars"] = self._declared_names(def_node, source)
+                    # Never merged by cAST: a merged chunk keeps only the first
+                    # chunk's name and metadata, which would hide these names.
+                    metadata["prevent_merge_across_concepts"] = True
+
+                # For @synthesize / @dynamic directives
+                elif def_node.type == "property_implementation":
+                    metadata["kind"] = "property"
+                    metadata["directive"] = def_node.children[0].type.lstrip("@")
+                    metadata["properties"] = self._property_impl_names(def_node, source)
+                    # One chunk per directive, for the same reason as ivars.
+                    metadata["prevent_merge_across_concepts"] = True
+
+                # For functions, variables, types and macros that are plain C, the
+                # same kinds as in a C file
+                elif kind := definition_kind(def_node):
+                    metadata["kind"] = kind
+
         elif concept == UniversalConcept.COMMENT:
             if "definition" in captures:
                 comment_node = captures["definition"]
@@ -600,8 +779,6 @@ class ObjCMapping(BaseMapping):
                     metadata["comment_type"] = "line"
                 elif comment_text.startswith("/*") and comment_text.endswith("*/"):
                     metadata["comment_type"] = "block"
-
-        # IMPORT concept not supported (get_query_for_concept returns None)
 
         return metadata
 

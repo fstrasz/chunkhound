@@ -7,6 +7,7 @@ use super::factory::EmbedConfig;
 use super::retry::{embed_with_retry, embed_with_split, RetryPolicy};
 use super::token::{estimate_tokens, BatchBuilder, BatchConfig};
 use super::EmbedBatchResult;
+use crate::cancellation::StopToken;
 use crate::error::PipelineError;
 use rayon::current_thread_index;
 use reqwest::blocking::Client;
@@ -40,7 +41,9 @@ impl HttpClientPool {
 
     pub(crate) fn client_slot(&self) -> Result<Arc<Mutex<Option<Client>>>, PipelineError> {
         let index = current_thread_index().unwrap_or(0);
-        let mut slots = self.clients.lock().map_err(|_| PipelineError::Cancelled)?;
+        let mut slots = self.clients.lock().map_err(|_| {
+            PipelineError::ProviderError("embedding client state unavailable".into())
+        })?;
         if slots.len() <= index {
             slots.resize_with(index + 1, || Arc::new(Mutex::new(None)));
         }
@@ -54,7 +57,9 @@ impl HttpClientPool {
         operation: impl FnOnce(&Client) -> Result<T, PipelineError>,
     ) -> Result<T, PipelineError> {
         let slot = self.client_slot()?;
-        let mut client = slot.lock().map_err(|_| PipelineError::Cancelled)?;
+        let mut client = slot.lock().map_err(|_| {
+            PipelineError::ProviderError("embedding client state unavailable".into())
+        })?;
         if client.is_none() {
             let mut builder = Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -68,7 +73,9 @@ impl HttpClientPool {
                     .map_err(|e| PipelineError::IoError(sanitize(e.to_string(), None)))?,
             );
         }
-        operation(client.as_ref().ok_or(PipelineError::Cancelled)?)
+        operation(client.as_ref().ok_or_else(|| {
+            PipelineError::ProviderError("embedding client state unavailable".into())
+        })?)
     }
 }
 
@@ -92,8 +99,26 @@ pub(crate) fn check_observed_dims(observed: &AtomicUsize, len: usize) -> bool {
 
 // ── Vector validation ───────────────────────────────────────────────────────
 
+/// Scale `vector` to unit length, leaving an all-zero vector unchanged.
+///
+/// Mirrors `l2_normalize` in Python's `shared_utils.py`. The norm is computed
+/// in `f64` because squaring a large `f32` component can overflow `f32`.
+fn l2_normalize(vector: &mut [f32]) {
+    let norm = vector
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    if norm > 0.0 {
+        for v in vector {
+            *v = (f64::from(*v) / norm) as f32;
+        }
+    }
+}
+
 /// Validate one embedding vector against the provider's config and the run's
 /// established dimension, optionally truncating for client-side truncation.
+/// A truncated vector is re-normalized to unit length.
 ///
 /// Returns `None` if the vector is invalid (empty, non-finite, wrong size, or
 /// dimension drift detected).
@@ -111,6 +136,7 @@ pub(crate) fn validate_vector(
             return None;
         }
         vector.truncate(target);
+        l2_normalize(&mut vector);
     } else if let Some(target) = config.output_dims {
         if vector.len() != target {
             return None;
@@ -133,8 +159,10 @@ pub(crate) fn run_embed_batch(
     texts: &[String],
     config: &EmbedConfig,
     observed_dims: &AtomicUsize,
+    stop: &StopToken,
     mut request_with_retry: impl FnMut(&[String]) -> Result<Vec<Vec<f32>>, PipelineError>,
-) -> Result<EmbedBatchResult, String> {
+) -> Result<EmbedBatchResult, PipelineError> {
+    stop.check()?;
     let mut result = EmbedBatchResult::empty(texts.len());
     let mut builder = BatchBuilder::new(BatchConfig {
         max_tokens: config.max_tokens_per_batch,
@@ -142,6 +170,7 @@ pub(crate) fn run_embed_batch(
     });
     let mut batches = Vec::new();
     for (index, text) in texts.iter().enumerate() {
+        stop.check()?;
         if estimate_tokens(text) > config.max_tokens_per_batch {
             result.errors.push(format!(
                 "input {index}: {}",
@@ -157,8 +186,9 @@ pub(crate) fn run_embed_batch(
         batches.push(batch);
     }
     for batch in batches {
+        stop.check()?;
         log::trace!("embedding batch token estimate: {}", batch.tokens);
-        for (offset, outcome) in embed_with_split(&batch.texts, &mut request_with_retry)
+        for (offset, outcome) in embed_with_split(&batch.texts, stop, &mut request_with_retry)?
             .into_iter()
             .enumerate()
         {
@@ -179,6 +209,7 @@ pub(crate) fn run_embed_batch(
             result.vectors[index] = Some(output);
         }
     }
+    stop.check()?;
     Ok(result)
 }
 
@@ -242,6 +273,7 @@ where
 
 /// Convenience wrapper used by both providers' `request_with_retry` methods.
 pub(crate) fn default_retry<T>(
+    stop: &StopToken,
     request: impl FnMut() -> Result<T, PipelineError>,
 ) -> Result<T, PipelineError> {
     embed_with_retry(
@@ -249,6 +281,7 @@ pub(crate) fn default_retry<T>(
             max_attempts: 3,
             base_delay: Duration::from_secs(1),
         },
+        stop,
         request,
     )
 }
@@ -316,6 +349,49 @@ pub(crate) fn sanitize(value: String, secret: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn truncating_config(output_dims: usize) -> EmbedConfig {
+        EmbedConfig {
+            provider: "openai".to_string(),
+            model: "test-model".to_string(),
+            api_key: None,
+            base_url: None,
+            output_dims: Some(output_dims),
+            matryoshka: false,
+            model_known: false,
+            client_side_truncation: true,
+            api_version: None,
+            ssl_verify: true,
+            is_azure: false,
+            azure_endpoint: None,
+            azure_deployment: None,
+            max_tokens_per_batch: 8191,
+            max_items_per_batch: 100,
+            analytics: None,
+        }
+    }
+
+    /// Squaring `f32::MAX` overflows `f32`; an infinite norm would turn a
+    /// valid vector into zeros.
+    #[test]
+    fn client_side_truncation_normalizes_large_components() {
+        let vector = validate_vector(
+            &truncating_config(2),
+            &AtomicUsize::new(0),
+            vec![f32::MAX, 0.0, 1.0],
+        );
+        assert_eq!(vector, Some(vec![1.0, 0.0]));
+    }
+
+    #[test]
+    fn client_side_truncation_keeps_a_zero_prefix_unchanged() {
+        let vector = validate_vector(
+            &truncating_config(2),
+            &AtomicUsize::new(0),
+            vec![0.0, 0.0, 1.0],
+        );
+        assert_eq!(vector, Some(vec![0.0, 0.0]));
+    }
 
     /// The five phrasings Python recognises, lowercased as `parse_response`
     /// hands them over. Each must reach the recoverable split path.

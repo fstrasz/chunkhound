@@ -28,15 +28,11 @@ entirely:
   `ProcessPoolExecutor` workers in production — never propagates an
   exception.
 
-Both deliberately avoid going through `ProcessPoolExecutor.map()`: the
-Python indexing path calls `multiprocessing.set_start_method("spawn")`
-globally and permanently for the process (see
-`IndexingCoordinator._ensure_mp_start_method`), so once any earlier test in
-the same session exercises that path, monkeypatching a production module
-attribute would silently stop working for any later fork-reliant test —
-spawned workers re-import modules fresh and never see the patch. Testing at
-these two boundaries instead is deterministic regardless of test order or
-which multiprocessing start method is active.
+Both deliberately avoid going through `ProcessPoolExecutor.map()`: spawned
+workers re-import modules fresh and never see a parent-process monkeypatch of
+a production module attribute. Testing at these two boundaries instead is
+deterministic regardless of test order or the process's multiprocessing start
+method.
 """
 
 from pathlib import Path
@@ -118,14 +114,14 @@ class TestParseErrorPerFile:
         bad_file = tmp_path / "broken.py"
         bad_file.write_text("def broken():\n    return 1\n")
 
-        def _raising_parse_file_callback(
-            file_path, detect_embedded_sql=True, config_file_size_threshold_kb=20,
-            index_unknown_files=False,
-        ):
+        def _raising_create_parser(*args, **kwargs):
             raise RuntimeError("simulated parser crash")
 
+        # Fail at the parser boundary _parse_admitted_file uses, so the real
+        # _parse_one_file exception handling runs (it no longer calls
+        # parse_file_callback directly — admission gates run first).
         monkeypatch.setattr(
-            pipeline_bridge, "parse_file_callback", _raising_parse_file_callback
+            pipeline_bridge, "create_parser_for_language", _raising_create_parser
         )
 
         lang, chunks, error, _skip = pipeline_bridge._parse_one_file(

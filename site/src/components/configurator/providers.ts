@@ -23,6 +23,24 @@ import {
   RUNCRATE_SVG,
   UBERLLM_SVG,
   AIGROW_SVG,
+  TEAMOROUTER_SVG,
+  LLMTR_SVG,
+  MORSE_SVG,
+  INFER_SVG,
+  AIRUB_SVG,
+  KUNAVO_SVG,
+  BF16_SVG,
+  WORLDROUTER_SVG,
+  ATLARA_SVG,
+  HOPSCOTCH_SVG,
+  FLUENCE_SVG,
+  SIDEHOP_SVG,
+  FLATKEY_SVG,
+  XINDU_SVG,
+  HARYAI_SVG,
+  VOIGHT_SVG,
+  NODECODE_SVG,
+  AIAPI_NETWORK_SVG,
   VERCEL_SVG,
   VLLM_SVG,
   VOYAGEAI_SVG,
@@ -236,7 +254,7 @@ export const embeddingProviders: ConfiguratorEmbeddingProviderOption[] = [
       rerank_model: "Qwen/Qwen3-Reranker-0.6B",
       // vLLM serves one model per process, so the reranker is a second service.
       // The Qwen reranker needs `--task score` + HF overrides to expose the
-      // Cohere-compatible /rerank API (see docs/configuration.md "vLLM").
+      // Cohere-compatible /rerank API (see docs/configuration.template.md "vLLM").
       rerank_url: "http://localhost:8001/v1/rerank",
       rerank_format: "cohere",
     },
@@ -255,7 +273,7 @@ vllm serve Qwen/Qwen3-Reranker-0.6B --task score --hf-overrides '{"architectures
 ];
 
 // Model IDs verified against live catalogs; CATALOG_VERIFIED in constants.ts
-// owns the date, and configuration.md plus CHANGELOG.md hold guarded copies.
+// owns the date, and configuration.template.md plus CHANGELOG.md hold guarded copies.
 // OpenRouter's API (openrouter.ai/api/v1/models), Vercel AI Gateway (ai-gateway.vercel.sh/v1/models),
 // models.dev (orcarouter, opencode), and provider docs (ai.google.dev,
 // api-docs.deepseek.com, docs.x.ai). The backend does not validate LLM model IDs —
@@ -387,14 +405,14 @@ export const llmProviders: ConfiguratorProviderOption[] = [
   },
   {
     id: "uberllm",
-    name: "UberLLM",
+    name: "MartLLM",
     svg: UBERLLM_SVG,
     description: "Recommended model: DeepSeek V4.1 Flash",
     config: { provider: "uberllm", model: RESEARCH_MODEL },
-    apiKeyPlaceholder: "<YOUR_UBERLLM_API_KEY>",
+    apiKeyPlaceholder: "<YOUR_MARTLLM_API_KEY>",
     group: "cloud",
     requirements: [requirements.uberllmApiKey],
-    recommendation: `<strong>DeepSeek V4.1 Flash</strong> (<code>${RESEARCH_MODEL}</code>) — the OpenAI-compatible route through UberLLM.`,
+    recommendation: `<strong>DeepSeek V4.1 Flash</strong> (<code>${RESEARCH_MODEL}</code>) — the OpenAI-compatible route through MartLLM.`,
   },
   {
     id: "aigrow",
@@ -407,6 +425,237 @@ export const llmProviders: ConfiguratorProviderOption[] = [
     requirements: [requirements.aigrowApiKey],
     recommendation:
       "<strong>Claude Haiku 5.5</strong> — the OpenAI-compatible route through AIGROW.",
+  },
+  {
+    id: "teamorouter",
+    name: "TeamoRouter",
+    svg: TEAMOROUTER_SVG,
+    description: "Recommended model: DeepSeek V4 Flash",
+    config: { provider: "teamorouter", model: "deepseek-v4-flash" },
+    apiKeyPlaceholder: "<YOUR_TEAMOROUTER_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.teamorouterApiKey],
+    recommendation:
+      "<strong>DeepSeek V4 Flash</strong> — the OpenAI-compatible route through TeamoRouter.",
+  },
+  {
+    id: "llmtr",
+    name: "LLMTR",
+    svg: LLMTR_SVG,
+    description: "Recommended model: Qwen3.8 Flash",
+    config: { provider: "llmtr", model: "qwen/qwen3.8-flash" },
+    apiKeyPlaceholder: "<YOUR_LLMTR_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.llmtrApiKey],
+    recommendation:
+      "<strong>Qwen3.8 Flash</strong> — the OpenAI-compatible route through LLMTR.",
+  },
+  {
+    id: "morse",
+    name: "Morse",
+    svg: MORSE_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash",
+    config: { provider: "morse", model: "deepseek/deepseek-v4.1-flash" },
+    apiKeyPlaceholder: "<YOUR_MORSE_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.morseApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash</strong> — the OpenAI-compatible route through Morse, with zero data retention.",
+  },
+  {
+    id: "infer",
+    name: "Infer by Flow7",
+    svg: INFER_SVG,
+    description: "Recommended model: GPT-6.2 Sol",
+    config: { provider: "infer", model: "infer/gpt-6.2-sol:low-cost" },
+    apiKeyPlaceholder: "<YOUR_INFER_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.inferApiKey],
+    recommendation:
+      "<strong>GPT-6.2 Sol</strong> — the OpenAI-compatible route through Infer, on its Low cost route. The <code>:low-cost</code> suffix picks the route; <code>:official</code> uses the lab's own API.",
+  },
+  {
+    id: "airub",
+    name: "airub",
+    svg: AIRUB_SVG,
+    description: "Recommended model: Claude Sonnet 5.5",
+    config: { provider: "airub", model: "claude-sonnet-5-5" },
+    apiKeyPlaceholder: "<YOUR_AIRUB_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.airubApiKey],
+    recommendation:
+      "<strong>Claude Sonnet 5.5</strong> — through airub's OpenAI-compatible API.",
+  },
+  {
+    id: "kunavo",
+    name: "Kunavo",
+    svg: KUNAVO_SVG,
+    description: "Recommended model: Claude Haiku 4.5",
+    config: { provider: "kunavo", model: "claude-haiku-4-5" },
+    apiKeyPlaceholder: "<YOUR_KUNAVO_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.kunavoApiKey],
+    recommendation:
+      "<strong>Claude Haiku 4.5</strong> (<code>claude-haiku-4-5</code>) — research sends code to Kunavo and may incur charges.",
+  },
+  {
+    id: "bf16",
+    name: "bf16.ai",
+    svg: BF16_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash (Uncensored)",
+    config: {
+      provider: "bf16",
+      model: "deepseek/deepseek-v4.1-flash-uncensored",
+    },
+    apiKeyPlaceholder: "<YOUR_BF16_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.bf16ApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash (Uncensored)</strong> (<code>deepseek/deepseek-v4.1-flash-uncensored</code>) — 1M-context open-weight model routed through bf16.ai with zero prompt retention; research sends code to bf16.ai and may incur charges.",
+  },
+  {
+    id: "worldrouter",
+    name: "WorldRouter",
+    svg: WORLDROUTER_SVG,
+    description: "Recommended model: Claude Sonnet 4.6",
+    config: { provider: "worldrouter", model: "claude-sonnet-4-6:value-lite" },
+    apiKeyPlaceholder: "<YOUR_WORLDROUTER_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.worldrouterApiKey],
+    recommendation:
+      "<strong>Claude Sonnet 4.6</strong> — the OpenAI-compatible route through WorldRouter.",
+  },
+  {
+    id: "atlara",
+    name: "Atlara",
+    svg: ATLARA_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash",
+    config: { provider: "atlara", model: "DeepSeek-V4.1-Flash" },
+    apiKeyPlaceholder: "<YOUR_ATLARA_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.atlaraApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash</strong> — the OpenAI-compatible route through Atlara, with a 1M-token context window.",
+  },
+  {
+    id: "hopscotch",
+    name: "Hopscotch",
+    svg: HOPSCOTCH_SVG,
+    description: "Recommended model: Gemini 4 Neon",
+    config: { provider: "hopscotch", model: "google-aistudio/gemini-4-neon" },
+    apiKeyPlaceholder: "<YOUR_HOPSCOTCH_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.hopscotchApiKey],
+    recommendation:
+      "<strong>Gemini 4 Neon</strong>, through Hopscotch's OpenAI-compatible API. Model IDs name the serving provider (<code>provider/model</code>).",
+  },
+  {
+    id: "fluence",
+    name: "Fluence",
+    svg: FLUENCE_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash",
+    config: { provider: "fluence", model: "deepseek/deepseek-v4.1-flash" },
+    apiKeyPlaceholder: "<YOUR_FLUENCE_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.fluenceApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash</strong>, through Fluence Inference's OpenAI-compatible API, with a 1M-token context window. Model IDs use the <code>vendor/model</code> form.",
+  },
+  {
+    id: "sidehop",
+    name: "Sidehop",
+    svg: SIDEHOP_SVG,
+    description: "Recommended model: GLM 5.3",
+    config: { provider: "sidehop", model: "glm-5.3" },
+    apiKeyPlaceholder: "<YOUR_SIDEHOP_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.sidehopApiKey],
+    recommendation:
+      "<strong>GLM 5.3</strong> (<code>glm-5.3</code>) — 1M-context model through Sidehop's OpenAI-compatible API; research sends code to Sidehop and may incur charges.",
+  },
+  {
+    id: "flatkey",
+    name: "Flatkey",
+    svg: FLATKEY_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash",
+    config: { provider: "flatkey", model: "deepseek-v4-1-flash-1214" },
+    apiKeyPlaceholder: "<YOUR_FLATKEY_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.flatkeyApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash</strong> (<code>deepseek-v4-1-flash-1214</code>) — the OpenAI-compatible route through Flatkey.",
+  },
+  {
+    id: "gmicloud",
+    name: "GMI Cloud",
+    svg: API_ROUTE_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash",
+    config: { provider: "gmicloud", model: "deepseek-ai/DeepSeek-V4.1-Flash" },
+    apiKeyPlaceholder: "<YOUR_GMI_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.gmicloudApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash</strong> (<code>deepseek-ai/DeepSeek-V4.1-Flash</code>) — 1M-context model through GMI Cloud's OpenAI-compatible API; research sends code to GMI Cloud and may incur charges.",
+  },
+  {
+    id: "xindu",
+    name: "Xindu",
+    svg: XINDU_SVG,
+    description: "Recommended model: DeepSeek V3.2",
+    config: { provider: "xindu", model: "deepseek-v3.2" },
+    apiKeyPlaceholder: "<YOUR_XINDU_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.xinduApiKey],
+    recommendation:
+      "<strong>DeepSeek V3.2</strong> (<code>deepseek-v3.2</code>) — example Chat Completions model through Xindu's OpenAI-compatible API; choose any chat model listed by <code>GET /v1/models</code> for your key. Research sends code to Xindu and may incur charges.",
+  },
+  {
+    id: "haryai",
+    name: "HaryAI",
+    svg: HARYAI_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash",
+    config: { provider: "haryai", model: "deepseek-flash" },
+    apiKeyPlaceholder: "<YOUR_HARYAI_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.haryaiApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash</strong> (<code>deepseek-flash</code>) — 1M-context model through HaryAI, a third-party OpenAI-compatible gateway. Research sends code to HaryAI and may incur charges.",
+  },
+  {
+    id: "voight",
+    name: "Voight",
+    svg: VOIGHT_SVG,
+    description: "Recommended model: Qwen3.8 27B",
+    config: { provider: "voight", model: "qwen/qwen3.8-27b" },
+    apiKeyPlaceholder: "<YOUR_VOIGHT_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.voightApiKey],
+    recommendation:
+      "<strong>Qwen3.8 27B</strong> (<code>qwen/qwen3.8-27b</code>) — 131K-context open model through Voight, a third-party OpenAI-compatible gateway. Research sends code to Voight and may incur charges.",
+  },
+  {
+    id: "nodecode",
+    name: "Nodecode",
+    svg: NODECODE_SVG,
+    description: "Recommended model: Cyber v1",
+    config: { provider: "nodecode", model: "nodecode-cyber-v1" },
+    apiKeyPlaceholder: "<YOUR_NODECODE_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.nodecodeApiKey],
+    recommendation:
+      "<strong>Cyber v1</strong> counts reasoning tokens toward the output limit. Choose a separate provider for embeddings.",
+  },
+  {
+    id: "aiapi-network",
+    name: "AI API (aiapi.network)",
+    svg: AIAPI_NETWORK_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash 1214",
+    config: { provider: "aiapi-network", model: "deepseek-v4.1-flash-1214" },
+    apiKeyPlaceholder: "<YOUR_AIAPI_NETWORK_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.aiapiNetworkApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash 1214</strong> (<code>deepseek-v4.1-flash-1214</code>) — 1M-context model through AI API (aiapi.network), a third-party OpenAI-compatible API. Research sends code to AI API and may incur charges.",
   },
   {
     id: "anthropic",
@@ -449,6 +698,18 @@ export const llmProviders: ConfiguratorProviderOption[] = [
     config: { provider: "claude-code-cli" },
     group: "agent",
     requirements: [requirements.claudeCode],
+  },
+  {
+    id: "antigravity-cli",
+    name: "Antigravity CLI",
+    svg: GEMINI_SVG,
+    description: "Google Antigravity CLI (agy)",
+    config: { provider: "antigravity-cli" },
+    // Older agy builds reject the --disable-slash-commands and --output-format
+    // flags ChunkHound passes and exit with code 2.
+    setupHint: "# Needs agy 1.1.9 or newer\nagy update",
+    group: "agent",
+    requirements: [requirements.antigravityCli],
   },
   {
     id: "gemini",

@@ -12,6 +12,10 @@ pub(crate) use callback::PythonEmbedCallback;
 pub(crate) use factory::{create_embed_fn, EmbedConfig};
 pub(crate) use openai::OpenAiProvider;
 pub(crate) use voyageai::VoyageAiProvider;
+// Re-exported for tests only: the chunking estimator's divergence from
+// the provider batching estimator is pinned in `pipeline::chunk_diff`.
+#[cfg(test)]
+pub(crate) use token::estimate_tokens;
 
 #[derive(Debug, Default)]
 pub(crate) struct EmbedBatchResult {
@@ -33,6 +37,18 @@ impl EmbedBatchResult {
 pub(crate) trait EmbedBatchFn: Send + Sync {
     /// Return exactly one slot, in input order, for each supplied text.
     fn embed_batch(&self, texts: &[String]) -> Result<EmbedBatchResult, String>;
+    fn embed_batch_cancellable(
+        &self,
+        texts: &[String],
+        stop: &crate::cancellation::StopToken,
+    ) -> Result<EmbedBatchResult, crate::error::PipelineError> {
+        stop.check()?;
+        let result = self
+            .embed_batch(texts)
+            .map_err(crate::error::PipelineError::ProviderError);
+        stop.check()?;
+        result
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]

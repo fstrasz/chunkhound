@@ -13,7 +13,7 @@ _DISCOVERY_TIMEOUT_CAP_SECONDS = 60.0
 
 
 class EmptyWebSearchError(Exception):
-    """DuckDuckGo returned no rows."""
+    """No engine served; any genuine-empty signal counts, even alongside refusals."""
 
 
 class NoPagesFetchedError(Exception):
@@ -21,11 +21,12 @@ class NoPagesFetchedError(Exception):
 
 
 class WebSearchTimeoutError(TimeoutError):
-    """Phase timeout; distinct from wait_for so 3.11 does not remap it."""
+    """Phase-deadline timeout, distinct from a provider or socket TimeoutError."""
 
 
 def websearch_discovery_timeout(total: float) -> float:
-    """Cap time spent on query expansion + DDG so it cannot consume research."""
+    """Cap time spent on query expansion + engine search so it cannot
+    consume research."""
     return min(_DISCOVERY_TIMEOUT_CAP_SECONDS, max(0.0, total / 4.0))
 
 
@@ -63,7 +64,7 @@ async def _cancel_and_wait(task: asyncio.Task[Any], *, deadline: float) -> None:
 
 
 async def _close_pages_by_deadline(
-    pages: AsyncGenerator[Any, None], *, deadline: float
+    pages: AsyncGenerator[Any], *, deadline: float
 ) -> None:
     """Close a page stream without delaying a timeout response past its deadline."""
     close_task = asyncio.create_task(pages.aclose())
@@ -90,10 +91,11 @@ async def run_websearch(
 ) -> tuple[dict[str, Any], list[str]]:
     """Expand, search, fetch, and research under one response deadline.
 
-    Discovery (expansion + DuckDuckGo) is capped at a quarter of the total,
+    Discovery (expansion + engine search) is capped at a quarter of the total,
     at most 60s. Fetch overlaps research under whatever time remains. Research
-    stays on the same task as the page async generator: wrapping only
-    research in wait_for moves iteration to a child task and hangs on 3.10.
+    and the page stream run in one child task awaited with asyncio.wait:
+    wait_for and asyncio.timeout wait for the cancelled work's cleanup, which
+    would push the timeout response past the deadline.
 
     When the total deadline expires, this function responds immediately and
     lets cooperative task/generator cleanup finish in the background. Callers
@@ -110,16 +112,26 @@ async def run_websearch(
 
     async def _run() -> tuple[dict[str, Any], list[str]]:
         discovery_s = websearch_discovery_timeout(total)
+        discovery_start = loop.time()
 
         async def discover() -> list[tuple[str, str, str]]:
             queries = await expand_web_queries(
                 query, llm_manager, previous_query=previous_query
             )
+            websearch_config = (
+                getattr(config, "websearch", None) if config is not None else None
+            )
+            # Cap engine search at the remaining discovery-phase window.
+            remaining = max(0.0, deadline - loop.time())
+            elapsed = loop.time() - discovery_start
+            engine_timeout = max(0.0, min(remaining, discovery_s - elapsed))
             return await search_multi(
                 queries,
                 limit,
                 progress_callback,
                 failure_callback=failure_callback,
+                websearch_config=websearch_config,
+                timeout_s=engine_timeout,
             )
 
         discovery_task = asyncio.create_task(discover())
@@ -132,9 +144,7 @@ async def run_websearch(
             await _cancel_and_wait(discovery_task, deadline=deadline)
 
         if not results:
-            raise EmptyWebSearchError(
-                f"No results found for {query!r} — DDG HTML structure may have changed"
-            )
+            raise EmptyWebSearchError(f"No results found for {query!r}")
         if progress_callback is not None:
             progress_callback(f"Found {len(results)} results, fetching content...")
 
@@ -199,9 +209,8 @@ async def run_websearch(
         raise
     except WebSearchTimeoutError:
         raise
-    except (asyncio.TimeoutError, TimeoutError):
-        # On 3.11+ asyncio.TimeoutError is the builtin, so provider/socket
-        # timeouts are indistinguishable by type. Only the budget decides.
+    except TimeoutError:
+        # Provider and socket timeouts share this class. Only the budget decides.
         if loop.time() >= deadline:
             raise _timeout("research", total) from None
         raise

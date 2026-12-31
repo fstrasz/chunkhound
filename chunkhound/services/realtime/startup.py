@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from functools import partial
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol, cast
 
 from loguru import logger
 
@@ -28,17 +26,9 @@ from .adapters import (
 from .events import (
     SimpleEventHandler,
     forward_to_loop,
-    ignore_windows_last_access,
     watchdog_event_filter,
+    windows_notify_filter,
 )
-from .inotify_overflow import InotifyOverflowDetection
-
-if TYPE_CHECKING:
-    from chunkhound.core.config.config import Config
-    from chunkhound.database_factory import DatabaseServices
-
-    from .context import RealtimeServiceContext
-    from .windows_split_watch import WindowsSplitWatch
 
 
 class RealtimeObserver(Protocol):
@@ -48,13 +38,12 @@ class RealtimeObserver(Protocol):
         self,
         event_handler: SimpleEventHandler,
         path: str,
+        *,
         recursive: bool = ...,
         event_filter: list[type] | None = ...,
     ) -> Any: ...
 
     def start(self) -> None: ...
-
-    def unschedule_all(self) -> None: ...
 
     def is_alive(self) -> bool: ...
 
@@ -69,32 +58,29 @@ class WatchdogBootstrap:
 
     observer: RealtimeObserver
     event_handler: SimpleEventHandler
-    inotify_overflow_detection: InotifyOverflowDetection
-    layout: WindowsSplitWatch | None = None
 
 
-def _create_watchdog_observer(
-    on_overflow: Callable[[], None],
-) -> tuple[RealtimeObserver, InotifyOverflowDetection]:
-    """Import watchdog only inside the watchdog startup path.
-
-    Returns the observer and whether a kernel inotify overflow reaches
-    ``on_overflow``: "active", "unavailable" (Linux, but no hook
-    could be installed) or "not_applicable" (not Linux).
-    """
-    from .inotify_overflow import create_inotify_observer
-
-    observer = create_inotify_observer(on_overflow)
-    if observer is not None:
-        return observer, "active"
-
+def _create_watchdog_observer() -> RealtimeObserver:
+    """Import watchdog only inside the watchdog startup path."""
+    if IS_WINDOWS:
+        return _create_windows_watchdog_observer()
     from watchdog.observers import Observer
 
-    ignore_windows_last_access()
-    detection: InotifyOverflowDetection = (
-        "unavailable" if sys.platform.startswith("linux") else "not_applicable"
-    )
-    return Observer(), detection
+    # watchdog annotates the handler as FileSystemEventHandler. SimpleEventHandler
+    # is the duck-typed handler and must stay importable without watchdog.
+    return cast(RealtimeObserver, Observer())
+
+
+def _create_windows_watchdog_observer() -> RealtimeObserver:
+    """Windows observer that does not subscribe to last-access updates.
+
+    watchdog 7.1.1 takes the mask as ``notify_filter``. One observer uses
+    that mask for every watch.
+    """
+    from watchdog.observers.read_directory_changes import WindowsApiObserver
+
+    created = WindowsApiObserver(notify_filter=windows_notify_filter())
+    return cast(RealtimeObserver, created)
 
 
 class RealtimeStartupStatusTracker:
@@ -124,7 +110,7 @@ class RealtimeStartupStatusTracker:
 
     @staticmethod
     def _utc_now() -> str:
-        return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        return datetime.now(UTC).replace(microsecond=0).isoformat()
 
     @staticmethod
     def _default_phase_snapshot() -> dict[str, Any]:
@@ -312,33 +298,6 @@ class RealtimeStartupStatusTracker:
 
 
 class RealtimeStartupMixin:
-    config: Config
-    services: DatabaseServices
-    watched_directories: set[str]
-    monitoring_ready: asyncio.Event
-    _monitoring_ready_at: str | None
-    observer: RealtimeObserver | None
-    event_handler: SimpleEventHandler | None
-    _realtime_context: RealtimeServiceContext
-    _resync_callback: (
-        Callable[[str, dict[str, Any] | None], Awaitable[dict[str, Any] | None]] | None
-    )
-    _resync_request_count: int
-    _watchdog_reconciling: bool
-    _watchdog_recovery_request: int | None
-    _watchdog_changes_task: asyncio.Task[None] | None
-    _watchdog_fallback_reason: str | None
-
-    def _use_windows_split_watch(self) -> bool:
-        if not IS_WINDOWS or self._resync_callback is None:
-            return False
-        try:
-            from watchdog.version import VERSION_INFO
-        except ImportError:
-            return False
-
-        return VERSION_INFO == (7, 1, 0)
-
     def _start_startup_phase(self, phase_name: str) -> None:
         self._startup_tracker.start_phase(phase_name)
         self._emit_status_update()
@@ -489,39 +448,39 @@ class RealtimeStartupMixin:
         """Return an absolute watch path without resolving junctions/symlinks."""
         return path.expanduser().absolute()
 
-    async def _cancel_processing_tasks(self) -> None:
-        if self.event_consumer_task:
-            self.event_consumer_task.cancel()
-            try:
-                await self.event_consumer_task
-            except asyncio.CancelledError:
-                pass
-            self.event_consumer_task = None
-
-        if self.process_task:
-            self.process_task.cancel()
-            try:
-                await self.process_task
-            except asyncio.CancelledError:
-                pass
-            self.process_task = None
+    async def _stop_rust_consumer(self) -> None:
+        """Stop the Rust consumer off the event loop, bounded in time."""
+        with self._rust_consumer_lock:
+            consumer = self.rust_consumer
+            self.rust_consumer = None
+        if consumer is None:
+            return
+        timeout = self._RUST_CONSUMER_STOP_TIMEOUT_SECONDS
+        try:
+            # The native stop joins the worker thread. Run it in a thread so
+            # the event loop keeps serving status and producers, and cap the
+            # wait so a stuck batch cannot stall shutdown forever.
+            await asyncio.wait_for(
+                asyncio.to_thread(consumer.stop),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Realtime Rust consumer stop did not finish within "
+                f"{timeout:.1f}s; continuing shutdown"
+            )
+        except Exception as error:  # pragma: no cover - defensive
+            logger.warning(f"Realtime Rust consumer stop failed: {error}")
 
     async def _stop_observer(self) -> None:
-        if self._watchdog_changes_task:
-            # Let an in-flight native registration finish before closing its observer.
-            self._watchdog_changes_stop.set()
-            await self._watchdog_changes_task
-            self._watchdog_changes_task = None
         if self.observer:
-            await asyncio.to_thread(self._stop_bootstrap_observer, self.observer)
+            self.observer.stop()
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self.observer.join, 1.0)
             if self.observer.is_alive():
                 logger.warning("Observer thread did not exit within timeout")
             self.observer = None
             self.event_handler = None
-        self.watched_directories.clear()
-        self._watchdog_reconciling = False
-        self._watchdog_recovery_request = None
-        self._watchdog_fallback_reason = None
 
     async def _cancel_polling_task(self) -> None:
         if self._polling_task:
@@ -549,8 +508,8 @@ class RealtimeStartupMixin:
             return
         if not future.done():
             try:
-                await asyncio.wait_for(asyncio.shield(future), timeout=1.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(future, timeout=1.0)
+            except (TimeoutError, asyncio.CancelledError):
                 pass
             except Exception as error:
                 logger.debug(
@@ -613,6 +572,9 @@ class RealtimeStartupMixin:
             self._monitor_adapter = self._build_monitor_adapter()
             self.monitoring_ready.clear()
             self._monitoring_ready_at = None
+            # Build the Rust consumer here, before any producer or
+            # monitor exists, so a late event after stop() never constructs one.
+            self.start_rust_consumer()
 
             effective_watch_path = requested_watch_path
             if self._monitor_adapter.backend_name != "watchman":
@@ -625,10 +587,7 @@ class RealtimeStartupMixin:
             self._emit_status_update()
 
             loop = asyncio.get_event_loop()
-
-            # Start all necessary tasks
-            self.event_consumer_task = asyncio.create_task(self._consume_events())
-            self.process_task = asyncio.create_task(self._process_loop())
+            self._realtime_loop = loop
 
             await self._monitor_adapter.start(effective_watch_path, loop)
             if not self._start_still_owned(start_generation):
@@ -663,7 +622,7 @@ class RealtimeStartupMixin:
             self._emit_status_update()
         except Exception as error:
             self._fail_startup_phase("realtime_start", str(error))
-            await self._cancel_processing_tasks()
+            await self._stop_rust_consumer()
             raise
         finally:
             if self._active_start_task is start_task:
@@ -696,8 +655,6 @@ class RealtimeStartupMixin:
         self._watchdog_bootstrap_future = None
         self._watchdog_bootstrap_abort = threading.Event()
 
-        await self._cancel_processing_tasks()
-
         if self._resync_dispatch_task:
             self._resync_dispatch_task.cancel()
             try:
@@ -706,147 +663,82 @@ class RealtimeStartupMixin:
                 pass
             self._resync_dispatch_task = None
 
-        # Cancel all active debounce tasks
-        # Defensive: clear all deduplication state (debounce + scan-tracked files).
-        # pending_files tracks both change-debounced and scan-priority files; stop() is
-        # the only place that purges scan entries.
-        self._pending_debounce.clear()
-        self.pending_files.clear()
         await self._transient_tasks.cancel_all()
 
-        self._pending_debounce.clear()
-        self._pending_mutations.clear()
-        self._pending_path_counts.clear()
-        self.pending_files.clear()
-        self._next_source_generation = 0
-        self._latest_source_generation_by_path.clear()
-        self._event_pressure_by_path.clear()
         # cancel_all() above cancelled any pending trailing filtered-status
         # publish; the final update below carries its counters.
         self._filtered_status_flush_pending = False
         self._filtered_status_last_emit = float("-inf")
-        self._active_change_generations.clear()
-        self._reserved_follow_up_change_generations.clear()
-        self.file_queue = asyncio.PriorityQueue()
-        self.event_queue = asyncio.Queue(maxsize=self._EVENT_QUEUE_MAXSIZE)
-        self._queue_sequence = 0
-        self._next_mutation_id = 0
 
         self._service_state = "stopped"
         self._monitor_adapter = None
-        self._inotify_overflow_detection = None
+        await self._stop_rust_consumer()
         self._emit_status_update()
 
     async def _setup_watchdog_with_timeout(
         self, watch_path: Path, loop: asyncio.AbstractEventLoop
     ) -> None:
-        """Try split coverage on Windows, then the recursive root, then polling."""
-        split = self._use_windows_split_watch()
-        self._watchdog_changes_stop = asyncio.Event()
-        reason = None
-        while True:
-            abort = self._watchdog_bootstrap_abort = threading.Event()
-            if reason is None:
-                future = loop.run_in_executor(
-                    None, self._bootstrap_fs_monitor, watch_path, loop, abort
-                )
-            else:
-                future = loop.run_in_executor(
-                    None, self._bootstrap_fs_monitor, watch_path, loop, abort, True
-                )
-            self._watchdog_bootstrap_future = future
-            future.add_done_callback(
-                partial(self._handle_watchdog_bootstrap_done, owner=abort)
-            )
-            try:
-                result = await asyncio.wait_for(
-                    asyncio.shield(future), timeout=self._WATCHDOG_SETUP_TIMEOUT_SECONDS
-                )
-            except asyncio.CancelledError:
-                abort.set()
-                raise
-            except Exception as error:
-                abort.set()
-                detail = (
-                    "Watchdog setup timed out"
-                    if isinstance(error, asyncio.TimeoutError)
-                    else f"Watchdog setup failed: {error}"
-                )
-                if split and reason is None:
-                    reason = detail
-                    self._watchdog_fallback_reason = reason
-                    continue
-                self._fail_startup_phase("watchdog_setup", detail)
-                self._watchdog_reconciling = split
-                await self._start_polling_backend(
-                    watch_path, reason=f"{detail}; switched to polling mode"
-                )
-                if split:
-                    await self._request_watchdog_recovery(reason or detail)
-                return
-            if result is None:
-                return
-            self._watchdog_reconciling = reason is not None
-            if result.layout is not None:
-                self.watched_directories.update(str(p) for p in result.layout.covered)
-            self._adopt_watchdog_monitor(
-                result.observer,
-                result.event_handler,
-                watch_path,
-                result.inotify_overflow_detection,
-            )
-            if result.layout is not None:
-                self._watchdog_changes_task = asyncio.create_task(
-                    self._monitor_windows_changes(result.layout, result.observer)
-                )
-            if reason:
-                self._set_warning(reason)
-                await self._request_watchdog_recovery(reason)
-            return
-
-    async def _request_watchdog_recovery(self, cause: str) -> None:
-        self._watchdog_recovery_request = self._resync_request_count + 1
-        await self._realtime_context.request_resync(
-            "watchdog_coverage_changed", {"cause": cause}
+        """Setup watchdog with timeout - fall back to polling if it takes too long."""
+        self._watchdog_bootstrap_abort = threading.Event()
+        self._watchdog_bootstrap_future = loop.run_in_executor(
+            None,
+            self._bootstrap_fs_monitor,
+            watch_path,
+            loop,
+            self._watchdog_bootstrap_abort,
+        )
+        self._watchdog_bootstrap_future.add_done_callback(
+            self._handle_watchdog_bootstrap_done
         )
 
-    async def _monitor_windows_changes(
-        self, layout: WindowsSplitWatch, observer: RealtimeObserver
-    ) -> None:
-        reason = await layout.wait_for_transition(self._watchdog_changes_stop)
-        if reason is None or self._watchdog_changes_stop.is_set():
-            return
-        self.monitoring_ready.clear()
-        self._monitoring_ready_at = None
-        self._watchdog_fallback_reason = reason
-        self._watchdog_reconciling = True
-        self._watchdog_recovery_request = None
-        self._service_state = "degraded"
-        self._set_warning(reason)
-        self.watched_directories.clear()
         try:
-            await asyncio.to_thread(layout.use_recursive_root, observer)
-            self.watched_directories.add(str(layout.root))
-        except Exception as error:
-            await asyncio.to_thread(self._stop_bootstrap_observer, observer)
-            self.observer = None
-            self.event_handler = None
-            if self._watchdog_changes_stop.is_set():
-                return
-            await self._start_polling_backend(
-                layout.root, f"Recursive watchdog setup failed: {error}"
+            bootstrap_result = await asyncio.wait_for(
+                asyncio.shield(self._watchdog_bootstrap_future),
+                timeout=self._WATCHDOG_SETUP_TIMEOUT_SECONDS,
             )
-        if not self._watchdog_changes_stop.is_set():
-            await self._request_watchdog_recovery(reason)
+            if bootstrap_result is None:
+                return
+            self._adopt_watchdog_monitor(
+                bootstrap_result.observer,
+                bootstrap_result.event_handler,
+                watch_path,
+            )
+        except TimeoutError:
+            self._watchdog_bootstrap_abort.set()
+            self._fail_startup_phase(
+                "watchdog_setup",
+                "Watchdog setup timed out",
+            )
+            logger.info(
+                f"Watchdog setup timed out for {watch_path} - falling back to polling"
+            )
+            await self._start_polling_backend(
+                watch_path,
+                reason="Watchdog setup timed out; switched to polling mode",
+            )
+        except Exception as e:
+            self._watchdog_bootstrap_abort.set()
+            self._fail_startup_phase(
+                "watchdog_setup",
+                f"Watchdog setup failed: {e}",
+            )
+            logger.warning(f"Watchdog setup failed: {e} - falling back to polling")
+            await self._start_polling_backend(
+                watch_path,
+                reason=f"Watchdog setup failed; switched to polling mode: {e}",
+            )
+        finally:
+            if (
+                self._watchdog_bootstrap_future
+                and self._watchdog_bootstrap_future.done()
+            ):
+                self._watchdog_bootstrap_future = None
 
     def _handle_watchdog_bootstrap_done(
         self,
         future: asyncio.Future[WatchdogBootstrap | None],
-        *,
-        owner: threading.Event | None = None,
     ) -> None:
         """Drain watchdog bootstrap exceptions and reflect unexpected failures."""
-        abort = owner or self._watchdog_bootstrap_abort
         if self._watchdog_bootstrap_future is future:
             self._watchdog_bootstrap_future = None
         if future.cancelled():
@@ -855,7 +747,12 @@ class RealtimeStartupMixin:
         try:
             bootstrap_result = future.result()
         except Exception as error:
-            logger.debug(f"Watchdog bootstrap finished with an error: {error}")
+            if (
+                not self._watchdog_bootstrap_abort.is_set()
+                and self._service_state not in {"stopping", "stopped"}
+            ):
+                logger.warning(f"Watchdog bootstrap failed: {error}")
+                self._set_error(f"Watchdog bootstrap failed: {error}")
             return
 
         if bootstrap_result is None:
@@ -863,28 +760,24 @@ class RealtimeStartupMixin:
 
         observer = bootstrap_result.observer
         if (
-            abort.is_set()
+            self._watchdog_bootstrap_abort.is_set()
             or self._using_polling
             or self._service_state in {"stopping", "stopped"}
         ):
-            future.get_loop().run_in_executor(
-                None, self._stop_bootstrap_observer, observer
-            )
+            self._stop_bootstrap_observer(observer)
 
     async def _start_polling_backend(
         self, watch_path: Path, reason: str, emit_warning: bool = True
     ) -> None:
         """Start polling mode and optionally record it as a fallback warning."""
         self._start_startup_phase("polling_setup")
-        self._inotify_overflow_detection = None
         if not self._using_polling or not self._polling_task:
             self._using_polling = True
             self._polling_task = asyncio.create_task(self._polling_monitor(watch_path))
         self._set_effective_backend("polling")
         await asyncio.sleep(self._POLLING_STARTUP_SETTLE_SECONDS)
-        if not self._watchdog_reconciling:
-            self._monitoring_ready_at = self._utc_now()
-            self.monitoring_ready.set()
+        self._monitoring_ready_at = self._utc_now()
+        self.monitoring_ready.set()
         self._debug(reason)
         self._complete_startup_phase("polling_setup")
         if emit_warning:
@@ -897,7 +790,6 @@ class RealtimeStartupMixin:
         observer: RealtimeObserver,
         event_handler: SimpleEventHandler,
         watch_path: Path,
-        inotify_overflow_detection: InotifyOverflowDetection,
     ) -> None:
         """Adopt a successfully bootstrapped watchdog observer into service state."""
         if (
@@ -910,16 +802,13 @@ class RealtimeStartupMixin:
 
         self.event_handler = event_handler
         self.observer = observer
-        self._inotify_overflow_detection = inotify_overflow_detection
         self._using_polling = False
         self.watched_directories.add(str(watch_path))
-        self._debug(
-            f"watchdog setup complete ({len(self.watched_directories)} watches)"
-        )
+        logger.debug("Watchdog setup completed successfully (recursive mode)")
+        self._debug("watchdog setup complete (recursive)")
         self._set_effective_backend("watchdog")
-        if not self._watchdog_reconciling:
-            self._monitoring_ready_at = self._utc_now()
-            self.monitoring_ready.set()
+        self._monitoring_ready_at = self._utc_now()
+        self.monitoring_ready.set()
         self._complete_startup_phase("watchdog_setup")
         self._emit_status_update()
 
@@ -940,100 +829,46 @@ class RealtimeStartupMixin:
         watch_path: Path,
         loop: asyncio.AbstractEventLoop,
         abort_event: threading.Event,
-        recursive_only: bool = False,
     ) -> WatchdogBootstrap | None:
         """Create and start a watchdog observer without mutating shared state."""
-        batch_lock = threading.Lock()
-        pending: list[tuple[str, Path]] | None = None
 
-        def drain(batch: list[tuple[str, Path]]) -> None:
-            nonlocal pending
-            with batch_lock:
-                if pending is batch:
-                    pending = None
-            for event_type, file_path in batch:
-                try:
-                    self._record_excluded_event(
-                        event_type, file_path, lexical_absolute=True
-                    )
-                except Exception as error:
-                    # One failed callback must not discard the rest of the batch.
-                    loop.call_exception_handler(
-                        {
-                            "message": "Error recording excluded watchdog event",
-                            "exception": error,
-                        }
-                    )
+        def on_overflow() -> None:
+            # Called on the watchdog thread; the service state lives on the loop.
+            loop.call_soon_threadsafe(self._record_inotify_overflow)
 
-        def forward_excluded(event_type: str, file_path: Path) -> None:
-            nonlocal pending
-            with batch_lock:
-                if pending is None:
-                    pending = [(event_type, file_path)]
-                    loop.call_soon_threadsafe(drain, pending)
-                else:
-                    pending.append((event_type, file_path))
-
-        def forward_source(event_type: str, file_path: Path) -> None:
-            nonlocal pending
-            # The preceding drain is already scheduled. Later rejects need
-            # their own drain behind this source and its queue callback.
-            with batch_lock:
-                pending = None
-                loop.call_soon_threadsafe(
-                    self._record_source_event, event_type, file_path
-                )
+        # Events are handed to `submit_event` directly (thread-safe, no loop
+        # hop). `submit_event` records the queue result itself, so the
+        # producer-side status counters keep working. The consumer was built
+        # in start() (which fails loudly if it cannot be); it is None only
+        # while the service is stopping (or when this bootstrap is driven
+        # directly without start(), as in filter-only handler tests), in
+        # which case the handler records a `no_consumer` drop.
+        consumer = self.ensure_rust_consumer()
+        submit_callback = consumer.submit_event if consumer is not None else None
 
         event_handler = SimpleEventHandler(
-            self.event_queue,
             self.config,
             loop,
             root_path=watch_path,
             queue_result_callback=self._handle_queue_result,
-            source_event_callback=forward_source,
+            source_event_callback=forward_to_loop(loop, self._record_source_event),
             filtered_event_callback=forward_to_loop(loop, self._record_filtered_event),
             admission_callback=self._should_admit_realtime_event,
-            excluded_event_callback=forward_excluded,
+            events_lost_callback=on_overflow,
+            submit_callback=submit_callback,
         )
 
-        def on_overflow() -> None:
-            # Called on the inotify thread; the service state lives on the loop.
-            loop.call_soon_threadsafe(self._record_inotify_overflow)
+        observer = _create_watchdog_observer()
 
-        observer, detection = _create_watchdog_observer(on_overflow)
-
-        layout = None
-        if self._use_windows_split_watch():
-
-            def resync_move() -> None:
-                loop.call_soon_threadsafe(
-                    self._realtime_context.schedule_loss_of_sync_resync,
-                    "watchdog_unpaired_move",
-                    None,
-                )
-
-            event_handler.unpaired_move_callback = resync_move
-            if not recursive_only:
-                from .windows_split_watch import WindowsSplitWatch
-
-                layout = WindowsSplitWatch(
-                    watch_path, self.config, self.services.provider, event_handler, loop
-                )
-                event_handler.intercept = layout.intercept
-        try:
-            if layout is not None:
-                layout.start(observer, abort_event)
-            else:
-                observer.schedule(
-                    event_handler,
-                    str(watch_path),
-                    recursive=True,
-                    event_filter=watchdog_event_filter(),
-                )
-                observer.start()
-        except Exception:
-            self._stop_bootstrap_observer(observer)
-            raise
+        # Use recursive=True to ensure all directory events are captured
+        # This is necessary for proper real-time monitoring of new directories
+        observer.schedule(
+            event_handler,
+            str(watch_path),
+            recursive=True,  # Use recursive for complete event coverage
+            event_filter=watchdog_event_filter(),
+        )
+        observer.start()
 
         # Wait for observer thread to be fully running
         # On Windows, observer thread startup can be noticeably slower.
@@ -1051,13 +886,9 @@ class RealtimeStartupMixin:
             return None
 
         if observer.is_alive():
-            return WatchdogBootstrap(observer, event_handler, detection, layout)
+            logger.debug(f"Started recursive filesystem monitoring for {watch_path}")
+            return WatchdogBootstrap(observer, event_handler)
 
         self._stop_bootstrap_observer(observer)
         raise RuntimeError("Observer failed to start within timeout")
 
-    async def _add_subdirectories_progressively(self, root_path: Path) -> None:
-        """No longer needed - using recursive monitoring."""
-        logger.debug(
-            "Progressive directory addition skipped (using recursive monitoring)"
-        )

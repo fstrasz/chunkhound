@@ -1,10 +1,11 @@
 """Contract tests: a parse worker that dies does not leave indexing stuck.
 
-Observed (TFS 65866): parse-pool workers died at start-up (an OSError releasing
+Observed on Windows: parse-pool workers died at start-up (an OSError releasing
 their call-queue semaphore), the executor became broken, and the start-up
-scan failed with BrokenProcessPool. The broken executor stayed the shared pool,
-so a scan leasing it again failed at once, and the failure reached the server
-as a string, so nothing could tell it apart from a permanent error.
+scan failed with BrokenProcessPool. The broken executor stayed the shared
+pool, so every later parse in the process failed at once, and the failure
+reached the server as a string, so nothing could tell it apart from a
+permanent error.
 
 These tests break the pool deterministically with a worker whose initializer
 exits at once, which is how the observed workers died: before running a task.
@@ -13,7 +14,8 @@ exits at once, which is how the observed workers died: before running a task.
 import multiprocessing
 import os
 import shutil
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
@@ -35,7 +37,7 @@ FIXTURE_FILE = (
 _DEAD_WORKER_EXIT_CODE = 3
 
 
-def _pool_whose_worker_dies(_max_workers: int) -> ProcessPoolExecutor:
+def _pool_whose_worker_dies() -> ProcessPoolExecutor:
     """A one-worker pool whose worker exits before it can run any task."""
     return ProcessPoolExecutor(
         max_workers=1,
@@ -46,20 +48,20 @@ def _pool_whose_worker_dies(_max_workers: int) -> ProcessPoolExecutor:
 
 
 @pytest.fixture
-def no_shared_pool():
-    """Start and end each test with no shared parse pool and no idle timer."""
-    pipeline_bridge._shut_down_parse_pool_at_exit()
+def broken_shared_pool(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Make the shared parse pool one whose worker dies; restore it afterwards."""
+    previous = pipeline_bridge._parse_pool
+    monkeypatch.setattr(pipeline_bridge, "_parse_pool", _pool_whose_worker_dies())
     yield
-    pipeline_bridge._shut_down_parse_pool_at_exit()
+    replacement = pipeline_bridge._parse_pool
+    pipeline_bridge._parse_pool = previous
+    if replacement is not None and replacement is not previous:
+        replacement.shutdown(cancel_futures=True)
 
 
 def test_a_dead_worker_is_logged_and_the_next_batch_gets_new_workers(
-    monkeypatch: pytest.MonkeyPatch, no_shared_pool: None
+    broken_shared_pool: None,
 ) -> None:
-    pools = iter([_pool_whose_worker_dies(1), ThreadPoolExecutor(max_workers=1)])
-    monkeypatch.setattr(
-        pipeline_bridge, "_new_parse_pool_locked", lambda _workers: next(pools)
-    )
     errors: list[str] = []
     sink = logger.add(lambda message: errors.append(str(message)), level="ERROR")
     try:
@@ -81,17 +83,14 @@ def test_a_dead_worker_is_logged_and_the_next_batch_gets_new_workers(
     assert chunks
 
 
-@pytest.mark.asyncio
-async def test_a_scan_that_lost_a_worker_fails_as_transient(
-    monkeypatch: pytest.MonkeyPatch, no_shared_pool: None, tmp_path: Path
-) -> None:
-    """The real indexing chain marks the failure as one a retry can fix."""
-    monkeypatch.setattr(
-        pipeline_bridge, "_new_parse_pool_locked", _pool_whose_worker_dies
-    )
+async def _scan_failure(
+    tmp_path: Path, file_names: tuple[str, ...]
+) -> DirectoryIndexingError:
+    """Index copies of the fixture through the real chain; return the failure."""
     project = tmp_path / "project"
     project.mkdir()
-    shutil.copy(FIXTURE_FILE, project / FIXTURE_FILE.name)
+    for name in file_names:
+        shutil.copy(FIXTURE_FILE, project / name)
     config = Config(
         target_dir=project,
         database={"provider": "duckdb", "path": str(tmp_path / "db")},
@@ -106,6 +105,17 @@ async def test_a_scan_that_lost_a_worker_fails_as_transient(
             await service.process_directory(project, no_embeddings=True)
     finally:
         disconnect_registry_db()
+    return failure.value
 
-    assert failure.value.transient is True
-    assert "BrokenProcessPool" in str(failure.value)
+
+@pytest.mark.asyncio
+async def test_a_scan_that_lost_a_worker_fails_as_transient(
+    broken_shared_pool: None, tmp_path: Path
+) -> None:
+    """The real indexing chain marks the failure as one a retry can fix."""
+    failure = await _scan_failure(tmp_path, (FIXTURE_FILE.name,))
+
+    assert failure.transient is True
+    assert "BrokenProcessPool" in str(failure)
+
+

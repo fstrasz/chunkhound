@@ -1,5 +1,6 @@
 use duckdb::Connection;
 
+use super::format::INDEX_FORMAT_VERSION;
 use super::DuckDbHnswBackend;
 use crate::error::DbError;
 
@@ -43,6 +44,27 @@ impl DuckDbHnswBackend {
         applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         description TEXT";
 
+    const EMBEDDING_TABLE_PREFIX: &str = "embeddings_";
+
+    /// Name of the table holding `dims`-dimension vectors. The name is fixed on
+    /// purpose: there is no setting to override it, because Python opens the
+    /// same database and builds the same name in `schema_constants.py`.
+    pub(super) fn embedding_table_name(dims: u32) -> String {
+        format!("{}{dims}", Self::EMBEDDING_TABLE_PREFIX)
+    }
+
+    /// `SIMILAR TO` pattern matching every name `embedding_table_name` can build.
+    pub(super) fn embedding_table_similar_pattern() -> String {
+        format!("{}[0-9]+", Self::EMBEDDING_TABLE_PREFIX)
+    }
+
+    pub(super) fn embedding_dims_from_table_name(table_name: &str) -> Option<u32> {
+        table_name
+            .strip_prefix(Self::EMBEDDING_TABLE_PREFIX)?
+            .parse()
+            .ok()
+    }
+
     /// Column DDL for an `embeddings_{dims}` table. Shared by
     /// `ensure_embedding_table_dims` (initial creation) and
     /// `run_attach_copy_compaction` (rebuilding during compaction) — see
@@ -65,6 +87,7 @@ impl DuckDbHnswBackend {
     // tests/contracts/test_schema_parity.py::TestSchemaParity catches column-level drift at CI time.
     // When adding or renaming columns, update schema_constants.py FIRST, then mirror here.
     pub(super) fn setup_schema(conn: &Connection) -> Result<(), DbError> {
+        Self::check_index_format(conn)?;
         conn.execute_batch(&format!(
             "
             CREATE SEQUENCE IF NOT EXISTS files_id_seq START 1;
@@ -80,12 +103,13 @@ impl DuckDbHnswBackend {
             CREATE INDEX IF NOT EXISTS idx_chunks_symbol ON chunks(symbol);
             CREATE TABLE IF NOT EXISTS schema_version ({schema_version});
             INSERT INTO schema_version (version, description)
-                SELECT 1, 'Initial schema'
-                WHERE NOT EXISTS (SELECT 1 FROM schema_version WHERE version = 1);
+                SELECT {format_version}, 'ChunkHound index format'
+                WHERE NOT EXISTS (SELECT 1 FROM schema_version);
         ",
             files = Self::FILES_COLUMNS_DDL,
             chunks = Self::CHUNKS_COLUMNS_DDL,
             schema_version = Self::SCHEMA_VERSION_COLUMNS_DDL,
+            format_version = INDEX_FORMAT_VERSION,
         ))?;
         Ok(())
     }
@@ -122,7 +146,7 @@ impl DuckDbHnswBackend {
     }
 
     pub(super) fn ensure_embedding_table_dims(conn: &Connection, dims: u32) -> Result<(), DbError> {
-        let table = format!("embeddings_{dims}");
+        let table = Self::embedding_table_name(dims);
         // Legacy compat: the 1536-dimension chunk_id index was originally named
         // idx_embeddings_1536_chunk_id; newer dimensions use idx_{dims}_chunk_id.
         // Mirrors schema_constants._embedding_chunk_id_index_name in Python.
@@ -164,11 +188,12 @@ impl DuckDbHnswBackend {
     pub(super) fn discover_embedding_tables(
         conn: &Connection,
     ) -> Result<Vec<(String, u32)>, DbError> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT table_name FROM information_schema.tables
              WHERE table_schema = 'main'
-             AND table_name SIMILAR TO 'embeddings_[0-9]+'",
-        )?;
+             AND table_name SIMILAR TO '{}'",
+            Self::embedding_table_similar_pattern()
+        ))?;
         let names: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .filter_map(|r| r.ok())
@@ -176,7 +201,7 @@ impl DuckDbHnswBackend {
         let result = names
             .into_iter()
             .filter_map(|name| {
-                let dims: u32 = name.strip_prefix("embeddings_")?.parse().ok()?;
+                let dims = Self::embedding_dims_from_table_name(&name)?;
                 Some((name, dims))
             })
             .collect();

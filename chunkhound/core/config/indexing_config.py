@@ -42,21 +42,28 @@ class IndexingConfig(BaseModel):
         default=False, description="Force re-indexing of all files"
     )
 
-    # Internal settings - not exposed to users
-    batch_size: int = Field(default=50, description="Internal batch size")
-    db_batch_size: int = Field(default=100, description="Internal DB batch size")
-    max_concurrent: int = Field(default=5, description="Internal concurrency")
-    cleanup: bool = Field(default=True, description="Internal cleanup setting")
-    ignore_gitignore: bool = Field(
-        default=False, description="Internal gitignore setting"
+    # Advanced tuning settings (user-settable)
+    batch_size: int = Field(default=50, description="Files per parsing batch")
+    db_batch_size: int = Field(
+        default=100, description="Chunks per database write batch"
     )
-    max_file_size_mb: int = Field(default=10, description="Internal file size limit")
+    max_concurrent: int = Field(default=5, description="Max concurrent parser workers")
+    cleanup: bool = Field(
+        default=True, description="Remove orphaned DB records after indexing"
+    )
+    max_file_size_mb: int = Field(
+        default=10, description="Skip files larger than this (MB)"
+    )
     config_file_size_threshold_kb: int = Field(
         default=20,
         description="Skip structured config files (JSON/YAML/TOML) larger than this (KB)",
+        json_schema_extra={
+            "docs": (
+                "Skip structured config files (JSON/YAML/TOML) larger than this (KB); "
+                "0 to disable"
+            )
+        },
     )
-    chunk_overlap: int = Field(default=50, description="Internal chunk overlap")
-    min_chunk_size: int = Field(default=50, description="Internal min chunk size")
     detect_embedded_sql: bool = Field(
         default=True,
         description="Detect and index SQL embedded in string literals",
@@ -74,8 +81,7 @@ class IndexingConfig(BaseModel):
     per_file_timeout_seconds: float = Field(
         default=3.0,
         description=(
-            "Maximum seconds to spend parsing a single file "
-            "(0 disables timeout)"
+            "Maximum seconds to spend parsing a single file (0 disables timeout)"
         ),
     )
     per_file_timeout_min_size_kb: int = Field(
@@ -111,6 +117,12 @@ class IndexingConfig(BaseModel):
     include: list[str] = Field(
         default_factory=lambda: _get_default_include_patterns(),
         description="Glob patterns for files to include (all supported languages)",
+        json_schema_extra={
+            "docs": (
+                "Glob patterns limiting which files are indexed; files not matching "
+                "any pattern are skipped. Default: all supported file types"
+            )
+        },
     )
 
     # NOTE: For backwards-compatibility, users may set indexing.exclude to
@@ -144,6 +156,13 @@ class IndexingConfig(BaseModel):
             "**/.cache/**",
             "tmp/**",
             "**/temp/**",
+            # Database runtime artifacts — the DuckDB database, its WAL, and the
+            # indexed-root sidecar. These are internal database state, never
+            # source; a custom include list can no longer be relied on to keep
+            # them out because include patterns now merge with the defaults.
+            "**/*.duckdb",
+            "**/*.duckdb.wal",
+            "**/*.duckdb.root.json",
             # Static Site Generators (Docusaurus, Next.js, Gatsby, VuePress, Nuxt)
             "**/.docusaurus/**",
             "**/.docusaurus-cache/**",
@@ -226,14 +245,22 @@ class IndexingConfig(BaseModel):
     exclude_mode: str | None = Field(
         default=None,
         description="Exclude source mode: combined|config_only|gitignore_only",
+        json_schema_extra={
+            "docs": (
+                "`combined`, `config_only`, or `gitignore_only`. When an explicit "
+                '`exclude` list is provided, defaults to `"combined"`; otherwise '
+                'defaults to `"gitignore_only"`'
+            )
+        },
     )
 
-    # Root-level file name for ChunkHound-specific ignores (gitwildmatch syntax)
-    chignore_file: str = Field(default=".chignore")
-
-    # Backend for .gitignore evaluation when repo-aware engine is used
-    # - "python": use pathspec-based evaluator (default)
-    # - "libgit2": use libgit2/pygit2 for native ignore decisions (optional)
+    # Which ignore ruleset to evaluate with. Both names are served by the one
+    # native Rust matcher since the ignore-engine cutover; the name selects the
+    # ruleset, not an implementation.
+    # - "python": python-mode rules — nested .gitignore, root-only gitignore for
+    #   non-repo trees (default)
+    # - "libgit2": libgit2-mode rules — config excludes first, nearest-repo
+    #   rules, .git/info/exclude, core.excludesFile (no longer needs pygit2)
     gitignore_backend: str = Field(
         default="python", description="Backend for gitignore evaluation: python|libgit2"
     )
@@ -303,7 +330,11 @@ class IndexingConfig(BaseModel):
         parser.add_argument(
             "--include",
             action="append",
-            help="File patterns to include (can be specified multiple times)",
+            help=(
+                "Glob patterns to include in addition to the defaults "
+                "(specify multiple times). Custom patterns extend the built-in "
+                "supported-language set; they do not restrict it."
+            ),
         )
 
         parser.add_argument(
@@ -405,11 +436,13 @@ class IndexingConfig(BaseModel):
         if force_reindex := os.getenv("CHUNKHOUND_INDEXING__FORCE_REINDEX"):
             config["force_reindex"] = force_reindex.lower() in ("true", "1", "yes")
 
-        # Handle comma-separated include/exclude patterns
+        # Handle comma-separated include/exclude patterns. Drop the spaces
+        # around each item: a leading space is part of a gitignore pattern, so
+        # "a, b" would otherwise yield " b", which never matches.
         if include := os.getenv("CHUNKHOUND_INDEXING__INCLUDE"):
-            config["include"] = include.split(",")
+            config["include"] = [p.strip() for p in include.split(",") if p.strip()]
         if exclude := os.getenv("CHUNKHOUND_INDEXING__EXCLUDE"):
-            config["exclude"] = exclude.split(",")
+            config["exclude"] = [p.strip() for p in exclude.split(",") if p.strip()]
 
         # Per-file timeout (seconds)
         if per_file_timeout := os.getenv(
@@ -485,7 +518,11 @@ class IndexingConfig(BaseModel):
             config["detect_embedded_sql"] = sql_detect.lower() in ("true", "1", "yes")
 
         if index_unknown := os.getenv("CHUNKHOUND_INDEXING__INDEX_UNKNOWN_FILES"):
-            config["index_unknown_files"] = index_unknown.lower() in ("true", "1", "yes")
+            config["index_unknown_files"] = index_unknown.lower() in (
+                "true",
+                "1",
+                "yes",
+            )
 
         return config
 
@@ -533,6 +570,41 @@ class IndexingConfig(BaseModel):
         """
         if self.index_unknown_files and "**/*" not in self.include:
             self.include = list(self.include) + ["**/*"]
+        return self
+
+    @model_validator(mode="after")
+    def _merge_user_includes_with_defaults(self) -> "IndexingConfig":
+        """Merge a user-supplied include list on top of the default patterns.
+
+        A custom ``include`` list extends the defaults instead of replacing
+        them: patterns are unioned (defaults first, user patterns appended)
+        and deduplicated so a user pattern already covered by the defaults
+        (e.g. ``**/*.py``) is not listed twice. An explicit empty list
+        intentionally falls back to the defaults (index all supported types)
+        rather than indexing nothing.
+
+        User-supplied detection relies on ``model_fields_set``: ``include``
+        is present there only when the caller explicitly provided it, never
+        when the ``default_factory`` generated it. That covers every entry
+        point uniformly - CLI flags, env vars, JSON config files, kwargs,
+        and direct ``IndexingConfig(include=[...])`` construction.
+
+        Ordering vs. ``_inject_wildcard_for_unknown_files`` is not
+        load-bearing: injection appends the ``**/*`` sentinel only when
+        absent, and the defaults never contain it, so either order yields
+        the same final set. The same property makes re-validation safe:
+        merging ``defaults + user patterns`` is idempotent (defaults first,
+        deduplicated), so re-running this validator on an already-merged
+        list -- including one that has since received the ``**/*`` sentinel
+        -- never duplicates or reorders patterns.
+        """
+        if "include" not in self.model_fields_set:
+            return self
+        merged = list(_get_default_include_patterns())
+        for pattern in self.include:
+            if pattern not in merged:
+                merged.append(pattern)
+        self.include = merged
         return self
 
     # Convenience helper for callers to interpret ignore source selection

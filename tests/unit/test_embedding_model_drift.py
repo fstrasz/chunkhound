@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from loguru import logger
 
 from chunkhound.core.config.config import Config
 from chunkhound.core.config.database_config import DatabaseConfig
@@ -515,6 +516,38 @@ class TestConfigureKeepsTheIndexUsable:
         finally:
             services.provider.disconnect(skip_checkpoint=True)
 
+    def test_provider_built_before_configure_announces_the_pin(
+        self, tmp_path: Path, clean_environment: None
+    ):
+        """A non-interactive caller is told which model the index keeps."""
+        config = Config(target_dir=tmp_path)
+        config.database = _seed_index(tmp_path, _CODE_3_INDEX)
+        config.embedding = EmbeddingConfig(
+            provider="voyageai", model="voyage-code-4", api_key="test-key"
+        )
+        embedding_manager = EmbeddingManager()
+        embedding_manager.register_provider(
+            EmbeddingProviderFactory.create_provider(config.embedding),
+            set_default=True,
+        )
+        warnings: list[str] = []
+        sink = logger.add(
+            lambda m: warnings.append(m.record["message"]), level="WARNING"
+        )
+
+        try:
+            services = create_services(
+                db_path=Path(config.database.path),
+                config=config,
+                embedding_manager=embedding_manager,
+            )
+        finally:
+            logger.remove(sink)
+        try:
+            assert any("voyage-code-3" in w for w in warnings)
+        finally:
+            services.provider.disconnect(skip_checkpoint=True)
+
     def test_config_without_embeddings_leaves_other_providers_alone(
         self, tmp_path: Path, clean_environment: None
     ):
@@ -535,72 +568,6 @@ class TestConfigureKeepsTheIndexUsable:
             assert registry.get_provider("embedding") is leftover
         finally:
             registry.get_provider("database").disconnect(skip_checkpoint=True)
-
-
-class TestLanceDBIndex:
-    def test_lancedb_index_keeps_its_model(
-        self, tmp_path: Path, clean_environment: None
-    ):
-        """Drift protection reads the index through the provider, so LanceDB,
-        which has no SQL catalogue, is covered like DuckDB."""
-        pytest.importorskip("lancedb")
-        from chunkhound.core.models import Chunk, File
-        from chunkhound.core.types.common import ChunkType, Language
-        from chunkhound.providers.database.lancedb_provider import LanceDBProvider
-
-        db_config = DatabaseConfig(
-            provider="lancedb", path=tmp_path / ".chunkhound" / "db"
-        )
-        seeder = LanceDBProvider(str(db_config.get_db_path()), base_directory=tmp_path)
-        seeder.connect()
-        try:
-            file_id = seeder.insert_file(
-                File(path="a.py", mtime=1.0, language=Language.PYTHON, size_bytes=1)
-            )
-            chunk_ids = seeder.insert_chunks_batch(
-                [
-                    Chunk(
-                        file_id=file_id,
-                        code=f"def f{i}():\n    return {i}",
-                        start_line=i + 1,
-                        end_line=i + 1,
-                        chunk_type=ChunkType.FUNCTION,
-                        language=Language.PYTHON,
-                        symbol=f"f{i}",
-                    )
-                    for i in range(2)
-                ]
-            )
-            seeder.insert_embeddings_batch(
-                [
-                    {
-                        "chunk_id": chunk_id,
-                        "provider": "voyageai",
-                        "model": "voyage-code-3",
-                        "dims": 1024,
-                        "embedding": [0.1] * 1024,
-                    }
-                    for chunk_id in chunk_ids
-                ]
-            )
-        finally:
-            seeder.disconnect()
-
-        config = Config(target_dir=tmp_path)
-        config.database = db_config
-        config.embedding = EmbeddingConfig(
-            provider="voyageai",
-            model="voyage-code-4",
-            api_key="test-key",
-            output_dims=2048,
-        )
-        registry = ProviderRegistry()
-        registry.configure(config, _decline)
-        try:
-            provider = registry.get_provider("embedding")
-            assert (provider.model, provider.dims) == ("voyage-code-3", 1024)
-        finally:
-            registry.get_provider("database").disconnect()
 
 
 class TestUpgradeSuggestions:

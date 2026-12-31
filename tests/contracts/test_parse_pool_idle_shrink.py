@@ -8,7 +8,6 @@ batch creates a new one.
 """
 
 import os
-import threading
 from types import SimpleNamespace
 
 import chunkhound.pipeline_bridge as pb
@@ -28,38 +27,34 @@ def _reset_pool() -> None:
 
 def test_idle_parse_pool_is_shut_down_and_recreated(monkeypatch, tmp_path):
     _reset_pool()
-    # Short, so the test is quick. The idle timer starts only when the last lease
-    # ends, and the test holds its own lease while it reads each pool.
-    monkeypatch.setattr(pb, "_PARSE_POOL_IDLE_SECONDS", 2.0)
     src = tmp_path / "a.py"
     src.write_text("def f():\n    return 1\n", encoding="utf-8")
     try:
-        # The idle timer clears _parse_pool before it calls shutdown(), so the
-        # test waits for shutdown() itself to return (TFS 65874). The test's
-        # lease keeps the timer from starting until the wrapper is installed and
-        # the workers are read.
-        shut_down = threading.Event()
-        with pb._leased_parse_pool(_CFG.parse_thread_pool_size) as pool:
-            first = pb.parse_batch_callback([str(src)], _CFG)
-            real_shutdown = pool.shutdown
+        # An hour of idle time, so the unleased reads below cannot race it.
+        monkeypatch.setattr(pb, "_PARSE_POOL_IDLE_SECONDS", 3600.0)
+        first = pb.parse_batch_callback([str(src)], _CFG)
+        pool = pb._parse_pool
+        assert pool is not None  # the batch went through the shared pool
+        workers = list(pool._processes.values())
+        assert workers
 
-            def shutdown_and_signal(*args, **kwargs):
-                real_shutdown(*args, **kwargs)
-                shut_down.set()
+        # A lease restarts the idle timer, now at 2 s.
+        monkeypatch.setattr(pb, "_PARSE_POOL_IDLE_SECONDS", 2.0)
+        with pb._leased_parse_pool(1) as leased:
+            assert leased is pool
 
-            pool.shutdown = shutdown_and_signal
-            workers = list(pool._processes.values())
-            assert workers
-
-        assert shut_down.wait(60), "idle parse pool shutdown did not finish in 60 s"
-        assert pb._parse_pool is None
-        # shutdown(wait=True) returns only after it has joined every worker.
+        # The timer clears _parse_pool before shutdown finishes joining workers.
+        timer = pb._parse_pool_idle_timer
+        assert timer is not None
+        timer.join(30)
+        assert not timer.is_alive(), "idle parse pool shutdown did not finish"
+        assert pb._parse_pool is None, "idle parse pool was never shut down"
         for worker in workers:
             assert not worker.is_alive()
 
-        with pb._leased_parse_pool(_CFG.parse_thread_pool_size) as new_pool:
-            assert pb.parse_batch_callback([str(src)], _CFG) == first
-            assert new_pool is not pool
+        assert pb.parse_batch_callback([str(src)], _CFG) == first
+        with pb._leased_parse_pool(1) as recreated:
+            assert recreated is not pool
     finally:
         _reset_pool()
 

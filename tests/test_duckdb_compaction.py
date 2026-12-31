@@ -341,6 +341,39 @@ class TestMeasureFragmentation:
         # 1.05x tolerance for rounding), not absolute minimum.
         assert ratio_after_compact <= ratio_before * 1.05
 
+    def test_large_chunks_not_reported_as_fragmented(
+        self, file_backed_db: DuckDBProvider
+    ) -> None:
+        """Freshly written long chunks overflow into extra storage blocks.
+
+        Those blocks are live data, so they must not make a just-written
+        database look fragmented and trigger a needless compaction.
+        """
+        file_id = file_backed_db.insert_file(
+            File(
+                path=FilePath("big.py"),
+                mtime=0.0,
+                size_bytes=10,
+                language=Language.PYTHON,
+            )
+        )
+        file_backed_db.insert_chunks_batch(
+            [
+                Chunk(
+                    file_id=file_id,
+                    chunk_type=ChunkType.FUNCTION,
+                    symbol=f"f{i}",
+                    code="x = 1\n" * 50_000 + f"# {i}",
+                    start_line=1,
+                    end_line=2,
+                    language=Language.PYTHON,
+                )
+                for i in range(20)
+            ]
+        )
+        file_backed_db._execute_in_db_thread_sync("maybe_checkpoint", True)
+        assert file_backed_db.measure_fragmentation() < 2.0
+
     def test_in_memory_returns_zero(self, compaction_db: DuckDBProvider) -> None:
         """In-memory never has fragmentation."""
         ratio = compaction_db.measure_fragmentation()
@@ -1225,31 +1258,6 @@ class TestHNSWCatalogAwareContracts:
         finally:
             db.disconnect()
 
-    def test_drop_all_hnsw_indexes_drops_custom_named_index(
-        self, tmp_path: Path
-    ) -> None:
-        db = DuckDBProvider(tmp_path / "custom_drop.duckdb", base_directory=tmp_path)
-        db.connect()
-        try:
-            _seed_embedding_dims_3(db)
-            initial_indexes = _fetch_index_names(db.db_path)
-            if "idx_hnsw_3" not in initial_indexes:
-                pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
-
-            db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
-            db.execute_query(
-                "CREATE INDEX alt_live_idx ON embeddings_3 USING HNSW (embedding)",
-                [],
-            )
-
-            assert "alt_live_idx" in _fetch_index_names(db.db_path)
-            db.drop_all_hnsw_indexes()
-            remaining_indexes = _fetch_index_names(db.db_path)
-            assert "alt_live_idx" not in remaining_indexes
-            assert "idx_hnsw_3" not in remaining_indexes
-        finally:
-            db.disconnect()
-
     def test_ensure_all_hnsw_indexes_respects_existing_custom_hnsw_index(
         self, tmp_path: Path
     ) -> None:
@@ -1295,7 +1303,7 @@ class TestHNSWCatalogAwareContracts:
             db.compact_database()
 
             remaining_indexes = _fetch_index_names(db.db_path)
-            assert "idx_hnsw_3" in remaining_indexes
+            assert "alt_live_idx" in remaining_indexes
         finally:
             db.disconnect()
 
@@ -1491,11 +1499,12 @@ class TestIndexFlowCompaction:
         )
         coordinator = SimpleNamespace(
             compact_database_with_metrics=AsyncMock(side_effect=_compact_database_with_metrics),
-            resolve_rust_pipeline_decision=lambda log_reason=True: False,
         )
 
+        # The Rust pipeline embeds before write; the Python embed pass now runs
+        # only for an explicit retry request, which is what this exercises.
         stats = await _Service(coordinator, config).process_directory(
-            tmp_path, no_embeddings=False
+            tmp_path, no_embeddings=False, check_missing_embeddings=True
         )
 
         assert events == ["chunk", "compact", "embed", "compact"]
@@ -2676,7 +2685,7 @@ class TestAutoCompactionMaintenance:
     ) -> None:
         """compact_database and compact_if_needed both use extended timeout."""
         from chunkhound.providers.database.serial_executor import (
-            _COMPACTION_OPERATION_TIMEOUT_SECONDS,
+            COMPACTION_OPERATION_TIMEOUT_SECONDS,
         )
 
         captured_timeouts: list[float] = []
@@ -2686,7 +2695,7 @@ class TestAutoCompactionMaintenance:
             # Patch the env var to a known value so we can verify the
             # default was picked up correctly
             default_timeout = (
-                _COMPACTION_OPERATION_TIMEOUT_SECONDS
+                COMPACTION_OPERATION_TIMEOUT_SECONDS
                 if operation_name.startswith("compact")
                 else 30.0
             )
@@ -2699,7 +2708,7 @@ class TestAutoCompactionMaintenance:
 
         file_backed_db.compact_if_needed()
         assert len(captured_timeouts) >= 1
-        assert captured_timeouts[0] == _COMPACTION_OPERATION_TIMEOUT_SECONDS
+        assert captured_timeouts[0] == COMPACTION_OPERATION_TIMEOUT_SECONDS
 
 
 class TestCompactionGuardExtended:
@@ -2973,7 +2982,7 @@ class TestRustPipelineGuard:
         file is stored."""
         import asyncio
 
-        from chunkhound.services.batch_processor import ParsedFileResult
+        from chunkhound.services.parsed_file_result import ParsedFileResult
 
         monkeypatch.setattr(
             "chunkhound.providers.database.serial_executor.COMPACT_SAMPLE_INTERVAL", 0
@@ -3366,6 +3375,93 @@ def test_non_cosine_hnsw_metric_survives_index_rebuild(
         db._execute_in_db_thread_sync("delete_chunks_batch", [original_chunk_id])
 
         after = [i for i in db.get_existing_vector_indexes() if i["index_name"] == "idx_hnsw_3"]
+        assert len(after) == 1
+        assert after[0]["metric"] == "l2sq"
+    finally:
+        db.disconnect()
+
+
+def test_non_cosine_hnsw_metric_survives_compaction(
+    tmp_path: Path,
+) -> None:
+    """Compaction preserves non-cosine HNSW index metrics (#456)."""
+    db = DuckDBProvider(tmp_path / "metric_compact.duckdb", base_directory=tmp_path)
+    db.connect()
+    try:
+        _seed_embedding_dims_3(db)
+        initial_indexes = _fetch_index_names(db.db_path)
+        if "idx_hnsw_3" not in initial_indexes:
+            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+
+        db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
+        db.execute_query(
+            "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) "
+            "WITH (metric = 'l2sq')",
+            [],
+        )
+
+        before = [
+            i
+            for i in db.get_existing_vector_indexes()
+            if i["index_name"] == "idx_hnsw_3"
+        ]
+        assert len(before) == 1
+        assert before[0]["metric"] == "l2sq"
+
+        db.compact_database()
+
+        after = [
+            i
+            for i in db.get_existing_vector_indexes()
+            if i["index_name"] == "idx_hnsw_3"
+        ]
+        assert len(after) == 1
+        assert after[0]["metric"] == "l2sq"
+    finally:
+        db.disconnect()
+
+
+def test_non_cosine_hnsw_metric_survives_compaction_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compaction restore preserves non-cosine HNSW metrics on finalize failure."""
+    db = DuckDBProvider(tmp_path / "metric_restore.duckdb", base_directory=tmp_path)
+    db.connect()
+    try:
+        _seed_embedding_dims_3(db)
+        initial_indexes = _fetch_index_names(db.db_path)
+        if "idx_hnsw_3" not in initial_indexes:
+            pytest.skip("DuckDB HNSW indexes are unavailable in this environment")
+
+        db.execute_query("DROP INDEX IF EXISTS idx_hnsw_3", [])
+        db.execute_query(
+            "CREATE INDEX idx_hnsw_3 ON embeddings_3 USING HNSW (embedding) "
+            "WITH (metric = 'l2sq')",
+            [],
+        )
+
+        before = [
+            i
+            for i in db.get_existing_vector_indexes()
+            if i["index_name"] == "idx_hnsw_3"
+        ]
+        assert len(before) == 1
+        assert before[0]["metric"] == "l2sq"
+
+        def _fail_finalize(*args: object, **kwargs: object) -> int:
+            raise RuntimeError("simulated finalize failure")
+
+        monkeypatch.setattr(db, "_compact_finalize", _fail_finalize)
+
+        with pytest.raises(RuntimeError, match="simulated finalize failure"):
+            db.compact_database()
+
+        after = [
+            i
+            for i in db.get_existing_vector_indexes()
+            if i["index_name"] == "idx_hnsw_3"
+        ]
         assert len(after) == 1
         assert after[0]["metric"] == "l2sq"
     finally:

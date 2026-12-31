@@ -12,7 +12,6 @@ import asyncio
 import base64
 import html
 import html.parser
-import itertools
 import math
 import os
 import re
@@ -23,8 +22,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
-from typing import IO, TYPE_CHECKING, Any, TypeVar
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+from typing import IO, TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 import psutil
 from loguru import logger
@@ -33,14 +34,129 @@ if TYPE_CHECKING:
     from http.client import HTTPMessage
 
     import zendriver as zd
+    from zendriver import cdp
 
 from chunkhound.utils.ssrf import validate_url, validate_url_sync
+from chunkhound.utils.websearch_verdict import (
+    EngineResponse,
+    Verdict,
+    status_evidence,
+    verdict_from_status,
+)
 
 _MAX_FETCH_CONCURRENCY = 5
 
-T = TypeVar("T")
-
 WEBSEARCH_LIMIT_MAX = 100
+
+
+def _resolve_ca_bundle() -> str | None:
+    """Return a system CA bundle honoring standard env overrides, else None.
+
+    curl_cffi defaults to its bundled certifi bundle; corporate TLS-inspecting
+    proxies need the OS trust store. CURL_CA_BUNDLE / SSL_CERT_FILE are the
+    documented overrides, so honor them before falling back to the default.
+    """
+    for var in ("CURL_CA_BUNDLE", "SSL_CERT_FILE"):
+        path = os.environ.get(var)
+        if path:
+            return path
+    return None
+
+
+def _http_request(
+    method: str,
+    url: str,
+    *,
+    params: dict[str, str] | None = None,
+    data: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, bytes]:
+    """Issue one engine request via curl_cffi and return (status, body).
+
+    curl_cffi wraps libcurl, whose TLS fingerprint passes DDG's bot filter
+    (urllib's native TLS is the guaranteed-bot fingerprint). No impersonate
+    profile is used: the probe showed the default profile is what returns a
+    real 200 SERP.
+
+    ``allow_redirects=False`` keeps 3xx statuses visible so the caller's
+    transient-3xx classification can run (curl_cffi follows redirects by
+    default, which would collapse a 302 into the final 200).
+
+    ``cancel_event`` aborts an in-flight body read: ``_read_bounded_curl``
+    raises URLError on the next chunk once it is set, and the ``finally``
+    below still closes the response.
+    """
+    from curl_cffi import requests as creq
+    from curl_cffi.requests.exceptions import RequestException
+
+    resp = None
+    try:
+        opt: dict[str, object] = {}
+        ca_bundle = _resolve_ca_bundle()
+        if ca_bundle is not None:
+            opt["verify"] = ca_bundle
+        resp = getattr(creq, method.lower())(
+            url,
+            params=params,
+            data=data,
+            headers=headers,
+            timeout=timeout,
+            stream=True,
+            allow_redirects=False,
+            **opt,
+        )
+        return resp.status_code, _read_bounded_curl(resp, cancel_event=cancel_event)
+    except RequestException as e:
+        # Surface curl_cffi network failures (timeout, DNS, connection reset,
+        # SSL) as URLError so _run_engine's per-query recovery applies.
+        cert = getattr(creq.exceptions, "CertificateVerifyError", ())
+        hint = ""
+        if isinstance(e, cert):
+            hint = (
+                " (certificate verify failed; set CURL_CA_BUNDLE or "
+                "SSL_CERT_FILE)"
+            )
+        raise urllib.error.URLError(f"{e}{hint}") from e
+    finally:
+        # Always close the response; swallow teardown errors so they never
+        # mask the in-flight URLError/ValueError (mid-stream reset risk).
+        if resp is not None:
+            with suppress(Exception):
+                resp.close()
+
+
+def _read_bounded_curl(
+    resp: Any,
+    max_bytes: int | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bytes:
+    """Stream a curl_cffi response body up to ``max_bytes``.
+
+    Mirror of ``_read_bounded`` for materialized urllib responses: iterates
+    in bounded chunks so an oversized response is caught before it is
+    fully buffered. ``max_bytes`` resolves at call time so this helper can
+    live above the ``_MAX_PAGE_BYTES`` constant definition.
+
+    ``cancel_event`` is checked once per chunk; when set it aborts with
+    URLError (the caller's ``finally`` still closes the response).
+    """
+    cap = _MAX_PAGE_BYTES if max_bytes is None else max_bytes
+    chunks: list[bytes] = []
+    total = 0
+    # iter_content has no chunk-size control in curl_cffi (chunk_size is
+    # ignored); our bounded-total check below enforces the cap.
+    for chunk in resp.iter_content():
+        if cancel_event is not None and cancel_event.is_set():
+            raise urllib.error.URLError("cancelled")
+        total += len(chunk)
+        if total > cap:
+            raise ValueError(f"Response exceeds maximum page size of {cap} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 
 # Cap on a single fetched page's body size. A target URL can be anything --
 # a mis-served multi-GB file, an infinite stream -- and there's no way to
@@ -391,7 +507,7 @@ async def _start_chrome(browser: zd.Browser) -> zd.Browser:
     try:
         await asyncio.wait_for(browser.start(), timeout=_BROWSER_START_TIMEOUT_S)
         return browser
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         await _cleanup_browser(browser)
         raise _launch_timeout() from exc
     except BaseException:
@@ -404,7 +520,7 @@ async def _shutdown_browser(browser: zd.Browser) -> None:
     cancelled = False
     try:
         await asyncio.wait_for(browser.stop(), timeout=_BROWSER_STOP_TIMEOUT_S)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.warning("Chrome stop exceeded {:g}s", _BROWSER_STOP_TIMEOUT_S)
     except asyncio.CancelledError:
         cancelled = True
@@ -611,7 +727,7 @@ def _raise_if_page_too_large(size: int) -> None:
         )
 
 
-async def _await_with_page_limit(
+async def _await_with_page_limit[T](
     awaitable: Awaitable[T], oversized: asyncio.Event
 ) -> T:
     """Abort a CDP operation as soon as streamed response bytes exceed the cap."""
@@ -635,15 +751,22 @@ async def _await_with_page_limit(
         await asyncio.gather(limit, return_exceptions=True)
 
 
-def _fetch(params: dict[str, str]) -> str:
-    data = urllib.parse.urlencode(params).encode()
-    req = urllib.request.Request(
+def _fetch(
+    params: dict[str, str], *, cancel_event: threading.Event | None = None
+) -> tuple[int, str]:
+    """POST one query page to the DDG HTML endpoint; return (status, body).
+
+    Non-200 statuses pass through untouched: classification is the caller's
+    job (see ``search``), not the transport's.
+    """
+    status, body = _http_request(
+        "post",
         "https://html.duckduckgo.com/html/",
-        data=data,
+        data=params,
         headers={"User-Agent": "Mozilla/5.0"},
+        cancel_event=cancel_event,
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return _read_bounded(resp).decode()
+    return status, body.decode()
 
 
 def _html_to_markdown(html_text: str) -> str:
@@ -879,8 +1002,74 @@ async def _close_tab_quietly(tab: zd.Tab) -> None:
     """
     try:
         await asyncio.wait_for(tab.close(), timeout=5)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pass
+
+
+@dataclass
+class _RequestGuard:
+    """Track Fetch initialization and refusals for active top-level frames."""
+
+    frames: dict[cdp.page.FrameId, Exception | None] = field(default_factory=dict)
+    enable_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    enabled: bool = False
+
+
+_request_guards: WeakKeyDictionary[zd.Browser, _RequestGuard] = WeakKeyDictionary()
+
+
+async def _block_private_requests(
+    browser: zd.Browser,
+) -> _RequestGuard:
+    """Hold intercepted Chrome requests until the URL passes ``validate_url``.
+
+    Returns the guard for the browser. Keeping the guard
+    on the browser connection covers related targets and lets it stay in
+    place for the browser's lifetime.
+    """
+    from zendriver import cdp
+
+    connection = browser.connection
+    if connection is None:
+        raise RuntimeError("Browser has no connection to intercept requests on")
+
+    guard = _request_guards.get(browser)
+    if guard is None:
+        # No await between finding the guard and registering its handler.
+        guard = _RequestGuard()
+        _request_guards[browser] = guard
+        frames = guard.frames
+
+        # ``async def`` for the reason given in ``_fetch_page``. An event that
+        # zendriver drops leaves its request held, so it is never sent.
+        async def on_request_paused(event: cdp.fetch.RequestPaused) -> None:
+            try:
+                await validate_url(event.request.url)
+            except Exception as exc:
+                if (
+                    event.resource_type is cdp.network.ResourceType.DOCUMENT
+                    and event.frame_id in frames
+                ):
+                    frames[event.frame_id] = exc
+                answer = cdp.fetch.fail_request(
+                    event.request_id, cdp.network.ErrorReason.BLOCKED_BY_CLIENT
+                )
+            else:
+                answer = cdp.fetch.continue_request(event.request_id)
+            try:
+                await connection.send(answer)
+            except Exception as exc:
+                # Usually the tab closed first and the request is gone.
+                logger.debug("Paused request not answered: {!r}", exc)
+
+        connection.add_handler(cdp.fetch.RequestPaused, on_request_paused)
+
+    async with guard.enable_lock:
+        if not guard.enabled:
+            # zendriver also enables the domain for the handler but hides failures.
+            await asyncio.wait_for(connection.send(cdp.fetch.enable()), timeout=10)
+            guard.enabled = True
+    return guard
 
 
 async def _fetch_page(
@@ -895,27 +1084,30 @@ async def _fetch_page(
     expose PDF bytes through the DOM.
 
     With ``validate_ssrf=True``, the initial URL is validated before
-    navigation and Chrome's final URL is validated before any content is
-    returned, so private-redirect content never enters the pipeline.
-    Chrome-path limitation: Chrome
-    performs the navigation itself, so final-URL validation discards
-    already-fetched internal content rather than preventing Chrome's
-    request. A side-effecting GET to an internal host or metadata
-    endpoint can still go out on the default Chrome path (blind SSRF);
-    only the urllib path (which validates every hop before fetching) is
-    fully preventive. Properly closing this needs CDP Fetch.requestPaused
-    interception, tracked in chunkhound issue #476
-    (https://github.com/chunkhound/chunkhound/issues/476) — until then,
-    users who need fully preventive validation should use the urllib
-    path (``browser=None``).
+    navigation, and each request Chrome reports (navigation, redirect hop,
+    subresource) is held until its URL is validated, so requests to
+    private hosts are refused before they are sent. The final URL is still
+    validated before any content is returned. Setting ``validate_ssrf=False``
+    skips per-fetch validation but leaves a previously installed browser guard active.
+
+    This check relies on Chrome's Fetch interception and does not replace
+    a network egress policy or bind Chrome's connections to the validated
+    DNS results.
     """
     from zendriver import cdp
+
+    if validate_ssrf:
+        guard = await _block_private_requests(browser)
+    else:
+        guard = _request_guards.get(browser)
 
     # ``new_tab=True`` is mandatory. Plain ``browser.get("about:blank")``
     # reuses the active tab, so concurrent fetches under the 5-way semaphore
     # would clobber each other's handlers and navigation state.
     tab = await browser.get("about:blank", new_tab=True)
     tab_closed = False
+    guarded_frame = None
+    frames = guard.frames if guard else {}
     try:
         # Buffer full ``ResponseReceived`` events (not ``event.response``):
         # ``loader_id`` lives on the event, not on ``Response``. We need it
@@ -965,6 +1157,12 @@ async def _fetch_page(
         if validate_ssrf:
             # Reject direct private URLs before Chrome navigates anywhere.
             await validate_url(url)
+        if guard is not None:
+            frame_tree = await asyncio.wait_for(
+                tab.send(cdp.page.get_frame_tree()), timeout=10
+            )
+            guarded_frame = frame_tree.frame.id_
+            frames[guarded_frame] = None
 
         # Non-blocking navigate — does NOT wait for load. Bound the send
         # itself so a stalled websocket cannot hang here indefinitely.
@@ -977,7 +1175,10 @@ async def _fetch_page(
         # on some platforms); other failure modes leave it None and fall
         # through to the response-wait timeout below. This branch is the
         # only failure surface for the former class — do not remove.
+        frame_id = nav_result[0]
         if nav_result[2]:
+            if blocked := frames.get(frame_id):
+                raise blocked
             raise ValueError(f"Navigation failed: {nav_result[2]}")
         nav_loader_id = nav_result[1]
         # Drain anything that arrived before nav_loader_id was set. Match
@@ -1001,9 +1202,8 @@ async def _fetch_page(
         if declared_size is not None:
             _raise_if_page_too_large(declared_size)
         if validate_ssrf:
-            # Chrome already followed any redirects to reach this final
-            # URL; validating it here still keeps internal content out
-            # of the pipeline (see the docstring limitation).
+            # Every hop was validated before it was sent; this also keeps
+            # out content whose host resolves to a private address by now.
             await validate_url(response.url or url)
         ct = _normalize_ct(
             response.headers.get("content-type") or response.headers.get("Content-Type")
@@ -1031,7 +1231,7 @@ async def _fetch_page(
                     timeout=10,
                 )
                 cookie_header = "; ".join(f"{c.name}={c.value}" for c in cookies)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 cookie_header = ""
             # Close the tab *before* urllib so Chrome stops holding the
             # in-flight PDF download. _close_tab_quietly only swallows
@@ -1091,13 +1291,27 @@ async def _fetch_page(
         await asyncio.wait_for(
             _await_with_page_limit(tab.wait(), oversized), timeout=30
         )
-        snapshot = await tab.evaluate(
-            f"""(() => {{
+        # Bounded because a synchronous XHR that is held blocks the page's
+        # scripts until it is answered.
+        try:
+            snapshot = await asyncio.wait_for(
+                tab.evaluate(
+                    f"""(() => {{
                 const html = document.documentElement.outerHTML;
                 const size = new TextEncoder().encode(html).length;
                 return size > {_MAX_PAGE_BYTES} ? {{oversized: true}} : {{html}};
             }})()"""
-        )
+                ),
+                timeout=30,
+            )
+        except Exception as exc:
+            if blocked := frames.get(frame_id):
+                raise blocked from exc
+            raise
+        if blocked := frames.get(frame_id):
+            # The page navigated itself to a private host; its document is
+            # gone or replaced by Chrome's error page.
+            raise blocked
         if not isinstance(snapshot, dict):
             raise ValueError("Unable to snapshot rendered page")
         if snapshot.get("oversized") is True:
@@ -1107,6 +1321,8 @@ async def _fetch_page(
             raise ValueError("Unable to snapshot rendered page")
         return ct, _check_page_size(html_str.encode("utf-8")), "utf-8"
     finally:
+        if guarded_frame is not None:
+            frames.pop(guarded_frame, None)
         if not tab_closed:
             await _close_tab_quietly(tab)
 
@@ -1125,6 +1341,9 @@ async def fetch_url_to_content(
     Shared between fetch_pages (websearch, which discards
     source_metadata) and `_fetch_with_retry` in `chunkhound.utils.fetchurl`
     (which threads it into `_derive_page_title`, §4.1a).
+
+    With ``validate_ssrf=False``, this call skips its own URL validation.
+    A guard already installed on the supplied Chrome instance remains active.
 
     Raises ValueError on unsupported Content-Type or empty rendered body.
     """
@@ -1196,7 +1415,7 @@ async def fetch_pages(
     urls: list[str],
     progress_callback: Callable[[str], None] | None = None,
     warning_callback: Callable[[str], None] | None = None,
-) -> AsyncGenerator[tuple[str, str, str | bytes], None]:
+) -> AsyncGenerator[tuple[str, str, str | bytes]]:
     """Yield completed bodies with a bounded, downstream-driven task window.
 
     At most _MAX_FETCH_CONCURRENCY requests/results exist ahead of the
@@ -1244,27 +1463,69 @@ async def fetch_pages(
             tasks.clear()
 
 
+# DDG's HTML endpoint emits a no-results sentinel on an empty SERP; its
+# presence on a 0-row page 1 distinguishes a genuine empty result page from
+# a layout drift.
+_DDG_EMPTY_SENTINEL = 'class="no-results'
+
+
 def search(
     query: str,
     limit: int = 30,
     progress_callback: Callable[[str], None] | None = None,
     *,
     cancel_event: threading.Event | None = None,
-) -> list[tuple[str, str, str]]:
+) -> EngineResponse:
+    """Run one query against DDG HTML and classify the response.
+
+    Verdict rules: parsed rows -> SERVED; non-200 -> ``verdict_from_status``;
+    page 1 with 0 rows and the no-results sentinel -> EMPTY; page 1 with 0
+    rows and no sentinel -> DRIFT. An empty page after page 1 is the normal
+    end of pagination, not a signal.
+    """
     results: list[tuple[str, str, str]] = []
     params: dict[str, str] = {"q": query, "b": ""}  # b = submit button name
     page_num = 0
+    status = 200
+    cancelled = False
     while cancel_event is None or not cancel_event.is_set():
         page_num += 1
         if progress_callback:
             progress_callback(f"Fetching page {page_num}...")
-        page = _fetch(params)
+        try:
+            status, page = _fetch(params, cancel_event=cancel_event)
+            rp = _ResultParser()
+            rp.feed(page)
+        except Exception:
+            # A later-page fetch/parse failure must not discard rows already
+            # collected from earlier pages. With no rows yet, re-raise so the
+            # orchestrator's generic handler classifies the failure.
+            if results:
+                return EngineResponse(
+                    tuple(results[:limit]),
+                    Verdict.TRANSIENT,
+                    status,
+                    "fetch/parse error mid-scan",
+                )
+            raise
         if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
             break
-        rp = _ResultParser()
-        rp.feed(page)
         if not rp.results:
-            break
+            if status != 200:
+                return _status_response(results, status)
+            if page_num > 1:
+                break  # empty later page = end of pagination
+            if _DDG_EMPTY_SENTINEL in page:
+                return EngineResponse(
+                    (),
+                    Verdict.EMPTY,
+                    status,
+                    "no-results sentinel present, 0 rows",
+                )
+            return EngineResponse(
+                (), Verdict.DRIFT, status, "missing no-results sentinel; layout drift"
+            )
         results.extend(rp.results)
         if len(results) >= limit:
             break
@@ -1274,7 +1535,21 @@ def search(
         if not next_params:
             break
         params = next_params
-    return results[:limit]
+    if cancelled or (cancel_event is not None and cancel_event.is_set()):
+        return EngineResponse(
+            tuple(results[:limit]),
+            Verdict.TRANSIENT,
+            status,
+            "cancelled",
+        )
+    return EngineResponse(tuple(results[:limit]), Verdict.SERVED, status)
+
+
+def _status_response(rows: list[tuple[str, str, str]], status: int) -> EngineResponse:
+    """Build a non-200 EngineResponse for the rows collected so far."""
+    return EngineResponse(
+        tuple(rows), verdict_from_status(status), status, status_evidence(status)
+    )
 
 
 def _normalize_url(raw: str) -> str:
@@ -1293,16 +1568,20 @@ async def search_multi(
     limit: int,
     progress_callback: Callable[[str], None] | None = None,
     failure_callback: Callable[[str, urllib.error.URLError], None] | None = None,
+    *,
+    websearch_config: Any = None,
+    timeout_s: float | None = None,
 ) -> list[tuple[str, str, str]]:
-    """Run multiple DDG queries sequentially, interleave by rank, dedupe.
+    """Run expanded queries across the configured search engines.
 
-    Sequential (not parallel) because DDG's HTML endpoint rate-limits
-    aggressively. Each variant is capped at the full ``limit`` (not
-    ``limit / n``) so that heavy cross-variant overlap — common when the
-    LLM produces near-synonym expansions — cannot leave the caller with
-    fewer than ``limit`` distinct URLs. All queries are executed — no
-    early exit — so diversity from later variants is not lost when an
-    earlier variant alone could saturate ``limit``.
+    Sequential per engine (not parallel) because engine HTML endpoints
+    rate-limit aggressively. Each variant is capped at the full ``limit``
+    (not ``limit / n``) so that heavy cross-variant overlap — common when
+    the LLM produces near-synonym expansions — cannot leave the caller
+    with fewer than ``limit`` distinct URLs. Every query runs unless the
+    engine refuses twice (early break: a third attempt is wasted budget) or
+    its time budget expires, so diversity from later variants is not lost
+    when an earlier variant alone could saturate ``limit``.
 
     Ordering is rank-major: every variant's rank-1 hit comes before any
     variant's rank-2 hit, etc. — so no single query dominates the head of
@@ -1310,64 +1589,31 @@ async def search_multi(
     stored ``(title, snippet)`` comes from the query where it ranked
     highest. Dedupe (first-occurrence-wins by ``_normalize_url``) and
     truncation to ``limit`` happen once, after every query has run.
-    Cost: worst case ``N × ceil(limit / page_size)`` page fetches —
-    traded against heavy cross-variant overlap silently under-filling
-    the result set.
 
-    On per-query URLError, invoke ``failure_callback`` when provided or
-    fall back to a ``logger.warning`` when no callback is supplied, and
-    continue with the remaining queries; if ALL raise, re-raise the
-    first.
+    This is the stable facade over the multi-engine orchestrator in
+    ``websearch_backends`` (engine order, cooldown, failover). When
+    ``websearch_config`` is None the default engine list is used.
+
+    On per-query URLError, invoke ``failure_callback`` when provided (or
+    ``logger.warning`` otherwise) and continue with the remaining queries.
+    Terminal outcomes: rows when an engine served; ``AllEnginesBlockedError``
+    when an engine refused; ``AllEnginesUnavailableError`` when an engine was
+    unavailable (transient/drift); ``[]`` only when every engine reported a
+    genuine empty.
     """
     if not queries:
         return []
-    queries = list(dict.fromkeys(queries))  # dedupe identical strings; preserves order
-    n = len(queries)
-    batches: list[list[tuple[str, str, str]]] = []
-    first_error: urllib.error.URLError | None = None
-    successes = 0
-    cancel_event = threading.Event()
-    try:
-        for i, q in enumerate(queries, start=1):
-            if progress_callback is None:
-                per_query_progress = None
-            else:
-                prefix = f"[{i}/{n}] "
+    from chunkhound.utils.websearch_backends import run_engine_search
 
-                def per_query_progress(msg: str) -> None:
-                    progress_callback(f"{prefix}{msg}")
+    if websearch_config is None:
+        from chunkhound.core.config.websearch_config import WebSearchConfig
 
-            try:
-                batch = await asyncio.to_thread(
-                    search,
-                    q,
-                    limit,
-                    per_query_progress,
-                    cancel_event=cancel_event,
-                )
-            except urllib.error.URLError as e:
-                if failure_callback is not None:
-                    failure_callback(q, e)
-                else:
-                    logger.warning(
-                        f"DDG query failed ({q!r}): {e.reason}; "
-                        "continuing with remaining queries"
-                    )
-                if first_error is None:
-                    first_error = e
-                continue
-            successes += 1
-            batches.append(batch)
-    finally:
-        cancel_event.set()
-    if successes == 0 and first_error is not None:
-        raise first_error
-    seen: dict[str, tuple[str, str, str]] = {}
-    for rank_row in itertools.zip_longest(*batches):
-        for row in rank_row:
-            if row is None:
-                continue
-            key = _normalize_url(row[1])
-            if key not in seen:
-                seen[key] = row
-    return list(seen.values())[:limit]
+        websearch_config = WebSearchConfig()
+    return await run_engine_search(
+        queries,
+        limit,
+        progress_callback=progress_callback,
+        failure_callback=failure_callback,
+        websearch_config=websearch_config,
+        timeout_s=timeout_s,
+    )

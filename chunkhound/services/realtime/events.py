@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
-from collections import deque
+import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from loguru import logger
 
@@ -16,7 +14,7 @@ from chunkhound.services.realtime_path_filter import RealtimePathFilter
 # The watchdog event types that can mean a file's content changed, and the type
 # the consumer sees for each. This map is the only place a watchdog type is
 # admitted; every other type is dropped where it arrives, before it takes an
-# event-queue slot.
+# event-buffer slot.
 # On Linux, inotify reports every open and close (`opened`, `closed`,
 # `closed_no_write`); a start-up scan or a type-check run reads the whole tree,
 # so letting those through filled the queue, overflowed it and forced a full
@@ -25,13 +23,12 @@ from chunkhound.services.realtime_path_filter import RealtimePathFilter
 # reports only on close). Without them two writes reach the consumer as
 # `modified, modified`, so its duplicate check must neither drop a write made
 # while the file is being processed nor let a dropped duplicate skip the
-# debounce refresh (see `_consume_events`).
-# `attrib` is a change: on Windows, watchdog 7 reports an in-place write as
+# debounce refresh (in the Rust consumer core).
+# `attrib` is a change: on Windows, watchdog reports an in-place write as
 # `attrib` whenever the record's change time is ahead of its write time, which
 # an ordinary append usually is, so for most writes it is the only signal. On
-# Linux it is IN_ATTRIB (chmod, touch), which watchdog 6 already reported as
-# `modified`. Reads raise no `attrib` on Windows because
-# ignore_windows_last_access() unsubscribes from last-access changes.
+# Linux it is IN_ATTRIB (chmod, touch). Reads raise no `attrib` on Windows
+# because the observer's notify_filter omits FILE_NOTIFY_CHANGE_LAST_ACCESS.
 WATCHDOG_TO_CONSUMER_EVENT = {
     "created": "created",
     "modified": "modified",
@@ -41,33 +38,19 @@ WATCHDOG_TO_CONSUMER_EVENT = {
 }
 
 
-def ignore_windows_last_access() -> None:
-    """Stop watchdog's Windows emitter from reporting last-access changes.
+def windows_notify_filter() -> int:
+    """Windows ``dwNotifyFilter`` with last-access removed.
 
-    When last-access updates are on (`fsutil behavior query
-    disablelastaccess`), every read of a file not read for an hour changes its
-    access time, and watchdog subscribes to that
-    (FILE_NOTIFY_CHANGE_LAST_ACCESS): without this, each read raises an event
-    (7: `attrib`, 6: `modified`) that takes a queue slot, and the start-up scan
-    reads every file. Writes still arrive through LAST_WRITE, SIZE and
-    ATTRIBUTES.
-
-    watchdog has no per-watch flag: it reads the module global
-    WATCHDOG_FILE_NOTIFY_FLAGS on every ReadDirectoryChangesW call (6.0 and
-    7.1), so clearing the bit before an observer starts covers every watch.
-    It is process-wide; ChunkHound's watchdog observer is its only user here.
+    watchdog 7.1.1 passes this to ``ReadDirectoryChangesW`` as
+    ``WindowsApiObserver(notify_filter=...)``. One observer uses one mask for
+    every watch. Writes still arrive through LAST_WRITE, SIZE and ATTRIBUTES.
     """
-    if os.name != "nt":
-        return
-    try:
-        from watchdog.observers import winapi
-    except ImportError:
-        return
-    flags = getattr(winapi, "WATCHDOG_FILE_NOTIFY_FLAGS", None)
-    last_access = getattr(winapi, "FILE_NOTIFY_CHANGE_LAST_ACCESS", None)
-    if flags is None or last_access is None:
-        return
-    winapi.WATCHDOG_FILE_NOTIFY_FLAGS = flags & ~last_access
+    from watchdog.observers.winapi import (
+        FILE_NOTIFY_CHANGE_LAST_ACCESS,
+        WATCHDOG_FILE_NOTIFY_FLAGS,
+    )
+
+    return WATCHDOG_FILE_NOTIFY_FLAGS & ~FILE_NOTIFY_CHANGE_LAST_ACCESS
 
 
 def watchdog_event_filter() -> list[type]:
@@ -78,24 +61,38 @@ def watchdog_event_filter() -> list[type]:
     watchdog 7 shares one inotify descriptor per observer and each
     `inotify_add_watch` replaces the inode's mask, so a narrower filter on one
     watch would silently narrow an overlapping one.
+
+    On Linux, watchdog 7.1.1's ``EventsLostEvent`` is included. The mask
+    builder ignores that class, so the kernel watch is unchanged. watchdog
+    drops the event unless the filter lists it. Windows buffer-overflow
+    events of the same class stay out of the filter.
     """
     # Imported here so this module stays importable without watchdog.
-    import watchdog.events as watchdog_events
+    from watchdog.events import (
+        DirCreatedEvent,
+        DirDeletedEvent,
+        DirMovedEvent,
+        EventsLostEvent,
+        FileAttribEvent,
+        FileCreatedEvent,
+        FileDeletedEvent,
+        FileModifiedEvent,
+        FileMovedEvent,
+    )
 
-    names = {
-        "created": ("FileCreatedEvent", "DirCreatedEvent"),
-        "modified": ("FileModifiedEvent",),
-        "deleted": ("FileDeletedEvent", "DirDeletedEvent"),
-        "moved": ("FileMovedEvent", "DirMovedEvent"),
-        # Only watchdog 7 has the attrib classes; 6 reports attrib as modified.
-        "attrib": ("FileAttribEvent",),
-    }
-    return [
-        getattr(watchdog_events, name)
-        for event_type in sorted(names)
-        for name in names[event_type]
-        if hasattr(watchdog_events, name)
+    classes: list[type] = [
+        FileAttribEvent,
+        FileCreatedEvent,
+        DirCreatedEvent,
+        FileDeletedEvent,
+        DirDeletedEvent,
+        FileModifiedEvent,
+        FileMovedEvent,
+        DirMovedEvent,
     ]
+    if sys.platform.startswith("linux"):
+        classes.append(EventsLostEvent)
+    return classes
 
 
 def normalize_file_path(path: Path | str) -> str:
@@ -103,29 +100,8 @@ def normalize_file_path(path: Path | str) -> str:
     return str(Path(path).resolve())
 
 
-def _in_tree_path(path: Path | str) -> Path:
-    """Absolute path as the event spelled it, links unresolved, for admission."""
-    return Path(os.path.abspath(path))
-
-
 QueueResultCallback = Callable[[str, Path, bool, str | None], None]
-
-
-class AdmissionCallback(Protocol):
-    """Decides an event's admission given the path filter's verdict.
-
-    ``excluded_dir`` is given for a delete the filter rejected because a
-    directory above it is excluded: the topmost such directory, in the tree.
-    """
-
-    def __call__(
-        self,
-        event_type: str,
-        file_path: Path,
-        should_index: bool,
-        *,
-        excluded_dir: Path | None = None,
-    ) -> bool: ...
+AdmissionCallback = Callable[[str, Path, bool], bool]
 
 
 class _WatchmanTranslationError(RuntimeError):
@@ -134,120 +110,33 @@ class _WatchmanTranslationError(RuntimeError):
         self.failure_kind = failure_kind
 
 
-def _record_realtime_queue_result(
-    queue_result_callback: QueueResultCallback | None,
-    event_type: str,
-    file_path: Path,
-    accepted: bool,
-    reason: str | None,
-) -> None:
-    try:
-        if queue_result_callback:
-            queue_result_callback(event_type, file_path, accepted, reason)
-    except Exception:
-        pass
-
-
-def _enqueue_realtime_event(
-    event_queue: asyncio.Queue[tuple[str, Path]] | None,
-    queue_result_callback: QueueResultCallback | None,
-    event_type: str,
-    file_path: Path,
-) -> None:
-    if event_queue is None:
-        _record_realtime_queue_result(
-            queue_result_callback,
-            event_type,
-            file_path,
-            False,
-            "queue_unavailable",
-        )
-        return
-
-    try:
-        event_queue.put_nowait((event_type, file_path))
-        _record_realtime_queue_result(
-            queue_result_callback,
-            event_type,
-            file_path,
-            True,
-            None,
-        )
-    except asyncio.QueueFull:
-        if queue_result_callback is None:
-            logger.warning(
-                f"Realtime event queue full; dropped {event_type} for {file_path}"
-            )
-        _record_realtime_queue_result(
-            queue_result_callback,
-            event_type,
-            file_path,
-            False,
-            "queue_full",
-        )
-    except Exception as error:
-        logger.warning(f"Failed to queue {event_type} event for {file_path}: {error}")
-        _record_realtime_queue_result(
-            queue_result_callback,
-            event_type,
-            file_path,
-            False,
-            type(error).__name__,
-        )
-
-
 def forward_to_loop(
-    loop: asyncio.AbstractEventLoop, callback: Callable[[str, Path], None]
-) -> Callable[[str, Path], None]:
+    loop: asyncio.AbstractEventLoop, callback: Callable[..., None]
+) -> Callable[..., None]:
     """Run an observer-thread event callback on the service's event loop.
 
     The event loop owns the service's event counters, event-pressure state and
     status snapshots; the watchdog observer calls back from its own thread.
     call_soon_threadsafe runs callbacks in the order they were scheduled, so a
-    source event is still recorded before the queueing of the same event.
+    source event is still recorded before the queueing of the same event. Any
+    positional or keyword arguments are forwarded unchanged, so callbacks with
+    wider signatures (e.g. the queue-result bookkeeping) ride the same path.
     """
 
-    def forward(event_type: str, file_path: Path) -> None:
-        loop.call_soon_threadsafe(callback, event_type, file_path)
+    def forward(*args: Any, **kwargs: Any) -> None:
+        loop.call_soon_threadsafe(callback, *args, **kwargs)
 
     return forward
-
-
-@dataclass(frozen=True, slots=True)
-class RealtimeMutation:
-    """One downstream realtime pipeline operation."""
-
-    mutation_id: int
-    operation: str
-    path: Path
-    first_queued_at: str
-    retry_count: int = 0
-    source_generation: int | None = None
-
-
-@dataclass(slots=True)
-class HotPathPressure:
-    """Bounded rolling event-pressure accounting for one logical path."""
-
-    event_timestamps: deque[float] = field(default_factory=deque)
-    coalesced_timestamps: deque[float] = field(default_factory=deque)
-    last_scope: str | None = None
-    last_event_type: str | None = None
-    last_observed_at: str | None = None
-    last_observed_monotonic: float = 0.0
 
 
 class SimpleEventHandler:
     """Watchdog-compatible event handler without import-time watchdog coupling."""
 
     def dispatch(self, event: Any) -> None:
-        if self.intercept is not None and self.intercept(event):
-            return
         self.on_any_event(event)
 
     def __init__(
         self,
-        event_queue: asyncio.Queue[tuple[str, Path]] | None,
         config: Config | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
         root_path: Path | None = None,
@@ -255,23 +144,30 @@ class SimpleEventHandler:
         source_event_callback: Callable[[str, Path], None] | None = None,
         filtered_event_callback: Callable[[str, Path], None] | None = None,
         admission_callback: AdmissionCallback | None = None,
-        excluded_event_callback: Callable[[str, Path], None] | None = None,
+        events_lost_callback: Callable[[], None] | None = None,
+        submit_callback: Callable[[str, Path], tuple[bool, str | None]] | None = None,
     ):
-        """``excluded_event_callback``, when given, records an event rejected
-        where it arrived in one call, in place of ``source_event_callback``
-        then ``filtered_event_callback``: each callback the service forwards
-        crosses to its event loop, and an install sends hundreds of thousands
-        of rejected events (TFS 65868)."""
-        self.event_queue = event_queue
         self.config = config
         self.loop = loop
         self._queue_result_callback = queue_result_callback
         self._source_event_callback = source_event_callback
         self._filtered_event_callback = filtered_event_callback
-        self._excluded_event_callback = excluded_event_callback
         self._admission_callback = admission_callback
-        self.intercept: Callable[[Any], bool] | None = None
-        self.unpaired_move_callback: Callable[[], None] | None = None
+        self._events_lost_callback = events_lost_callback
+        # Events are handed to the native consumer's `submit_event` directly
+        # from the observer thread: it is thread-safe and needs no event loop.
+        # None (filter-only use, e.g. folder discovery) means admitted events
+        # are recorded as dropped with a `no_consumer` reason.
+        self._submit_callback = submit_callback
+        # The observer thread must not touch loop-owned state directly: when a
+        # loop is available the queue-result bookkeeping is forwarded through
+        # forward_to_loop so it runs on the owning loop.
+        if (
+            submit_callback is not None
+            and loop is not None
+            and queue_result_callback is not None
+        ):
+            self._queue_result_callback = forward_to_loop(loop, queue_result_callback)
         if root_path is not None:
             self._root = root_path.resolve()
         else:
@@ -285,43 +181,29 @@ class SimpleEventHandler:
 
     def on_any_event(self, event: Any) -> None:
         """Handle filesystem events - simple queue operation."""
+        # watchdog 7.1.1 emits this after repairing watches. The path is the
+        # watch, not a changed file, so it must not take a queue slot.
+        if getattr(event, "event_type", None) == "events_lost":
+            self._report_events_lost()
+            return
+
         # No callbacks for a dropped read: each would cost a cross-thread call.
         event_type = WATCHDOG_TO_CONSUMER_EVENT.get(event.event_type)
         if event_type is None:
             return
 
-        if event_type == "moved" and (
-            not event.src_path or not getattr(event, "dest_path", "")
-        ):
-            # Windows can deliver NEW alone when a move crosses watch handles.
-            # Treat its destination as an arrival; an empty name is never a path.
-            if getattr(event, "dest_path", ""):
-                from watchdog.events import DirCreatedEvent, FileCreatedEvent
-
-                created = DirCreatedEvent if event.is_directory else FileCreatedEvent
-                self.on_any_event(created(event.dest_path))
-            if self.unpaired_move_callback and not getattr(
-                event, "is_synthetic", False
-            ):
-                self.unpaired_move_callback()
-            return
-
         # Handle directory creation
         if event_type == "created" and event.is_directory:
-            # An excluded directory is never resolved or walked. Judge it where
-            # it sits in the tree: resolving first would turn a link under
-            # node_modules/ into its target outside the root, which no exclude
-            # rule matches.
-            spelling = os.path.abspath(event.src_path)
-            in_tree = Path(spelling)
-            if self._path_filter.excludes_directory(
-                in_tree, absolute_spelling=spelling
-            ):
-                self._record_rejected_event("dir_created", in_tree)
+            # An excluded directory is never walked. Judge it where it sits in
+            # the tree: resolving first would turn a link under node_modules/
+            # into its target outside the root, which no exclude rule matches.
+            file_path = Path(normalize_file_path(event.src_path))
+            self._record_source_event("dir_created", file_path)
+            if self._path_filter.excludes_directory(Path(event.src_path)):
+                self._record_filtered_event("dir_created", file_path)
                 return
             # Queue directory creation for processing
-            self._record_source_event("dir_created", in_tree)
-            self._queue_admitted("dir_created", in_tree)
+            self._queue_event("dir_created", file_path)
             return
 
         # Handle directory deletion
@@ -341,37 +223,17 @@ class SimpleEventHandler:
             self._handle_move_event(event.src_path, event.dest_path)
             return
 
-        # Admission judges the file where it sits in the tree, not at the
-        # resolved target of a link above it (e.g. under node_modules/), and a
-        # rejected event is never resolved: a burst of excluded events must not
-        # pay for path resolution.
-        # A delete is recorded before admission: admitting a delete the path
-        # filter rejects asks the database whether the file was indexed, which
-        # can wait on the database, and a status read must count the event as
-        # of its arrival (TFS 65773). Admission of any other event answers from
-        # the path alone, so it is decided first and a rejected one is
-        # recorded in one call.
-        if event_type == "deleted":
-            in_tree = _in_tree_path(event.src_path)
-            self._record_source_event(event_type, in_tree)
-            if not self._should_admit_event(event_type, in_tree):
-                self._record_filtered_event(event_type, in_tree)
-                return
-            self._queue_admitted(event_type, in_tree)
+        # Resolve path to canonical form to avoid /var vs /private/var issues
+        file_path = Path(normalize_file_path(event.src_path))
+        self._record_source_event(event_type, file_path)
+
+        # Simple filtering for supported file types, with a shared
+        # previously-indexed delete exception for cleanup correctness.
+        if not self._should_admit_event(event_type, file_path):
+            self._record_filtered_event(event_type, file_path)
             return
 
-        # Simple filtering for supported file types.
-        spelling = os.path.abspath(event.src_path)
-        in_tree = Path(spelling)
-        should_index = self._path_filter.should_index(
-            in_tree, absolute_spelling=spelling
-        )
-        if not self._should_admit_event(event_type, in_tree, should_index=should_index):
-            self._record_rejected_event(event_type, in_tree)
-            return
-
-        self._record_source_event(event_type, in_tree)
-        self._queue_admitted(event_type, in_tree)
+        self._queue_event(event_type, file_path)
 
     def _should_index(self, file_path: Path) -> bool:
         """Check if file should be indexed based on config patterns.
@@ -385,8 +247,8 @@ class SimpleEventHandler:
 
     def _handle_move_event(self, src_path: str, dest_path: str) -> None:
         """Handle atomic file moves (temp -> final file)."""
-        src_file = _in_tree_path(src_path)
-        dest_file = _in_tree_path(dest_path)
+        src_file = Path(normalize_file_path(src_path))
+        dest_file = Path(normalize_file_path(dest_path))
         src_should_index = self._should_index(src_file)
         dest_should_index = self._should_index(dest_file)
         src_should_admit_delete = self._should_admit_event(
@@ -399,21 +261,29 @@ class SimpleEventHandler:
         if not src_should_index and dest_should_index:
             logger.debug(f"Atomic write detected: {src_path} -> {dest_path}")
             self._record_source_event("created", dest_file)
-            self._queue_admitted("created", dest_file)
+            self._queue_event("created", dest_file)
 
         # If moving FROM supported file -> handle as deletion + creation
         elif src_should_admit_delete and dest_should_index:
             logger.debug(f"File rename: {src_path} -> {dest_path}")
             self._record_source_event("deleted", src_file)
-            self._queue_admitted("deleted", src_file)
+            self._queue_event("deleted", src_file)
             self._record_source_event("created", dest_file)
-            self._queue_admitted("created", dest_file)
+            self._queue_event("created", dest_file)
 
         # If moving FROM supported file TO temp/unsupported -> deletion
         elif src_should_admit_delete and not dest_should_index:
             logger.debug(f"File moved to temp/unsupported: {src_path}")
             self._record_source_event("deleted", src_file)
-            self._queue_admitted("deleted", src_file)
+            self._queue_event("deleted", src_file)
+
+    def _report_events_lost(self) -> None:
+        if self._events_lost_callback is None:
+            return
+        try:
+            self._events_lost_callback()
+        except Exception as error:
+            logger.warning(f"lost filesystem events could not be reported: {error}")
 
     def _should_admit_event(
         self,
@@ -427,66 +297,28 @@ class SimpleEventHandler:
         )
         if self._admission_callback is None:
             return path_allowed
-        excluded_dir = None
-        if event_type == "deleted" and not path_allowed:
-            excluded_dir = self._path_filter.excluded_directory_of(file_path)
-        return self._admission_callback(
-            event_type, file_path, path_allowed, excluded_dir=excluded_dir
-        )
-
-    def _queue_admitted(self, event_type: str, in_tree: Path) -> None:
-        """Queue an admitted path by its resolved form, unless that leaves the root.
-
-        A path that resolves outside the root (a linked directory whose target
-        is elsewhere) cannot be stored under it, and the default startup scan,
-        which does not follow directory links, never indexes it either.
-
-        Admission judged the path where it sits; when resolving changes it, the
-        work is done on the target, so the target must pass the same policy:
-        a link ``alias.py -> ignored/secret.py`` must not index secret.py. A
-        delete is not rechecked, so a previously indexed path is still cleaned.
-        """
-        file_path = Path(normalize_file_path(in_tree))
-        if not file_path.is_relative_to(self._root):
-            self._record_filtered_event(event_type, in_tree)
-            return
-        if file_path != in_tree and not self._target_admitted(event_type, file_path):
-            self._record_filtered_event(event_type, in_tree)
-            return
-        self._queue_event(event_type, file_path)
-
-    def _target_admitted(self, event_type: str, target: Path) -> bool:
-        """Whether the resolved target of an admitted path passes the policy."""
-        if event_type == "deleted":
-            return True
-        if event_type == "dir_created":
-            return not self._path_filter.excludes_directory(target)
-        return self._should_admit_event(event_type, target)
+        return self._admission_callback(event_type, file_path, path_allowed)
 
     def _queue_event(self, event_type: str, file_path: Path) -> None:
-        """Queue an event for async processing."""
-        if not self.loop or self.loop.is_closed() or self.event_queue is None:
-            self._record_queue_result(event_type, file_path, False, "loop_unavailable")
+        """Hand an event to the consumer."""
+        # The native `submit_event` is thread-safe and needs no event loop, so
+        # the observer thread calls it directly. It returns (accepted, reason)
+        # and the queue result is recorded here so producer-side status
+        # counters keep working.
+        if self._submit_callback is None:
+            self._record_queue_result(event_type, file_path, False, "no_consumer")
             return
-
         try:
-            self.loop.call_soon_threadsafe(
-                _enqueue_realtime_event,
-                self.event_queue,
-                self._queue_result_callback,
-                event_type,
-                file_path,
-            )
+            accepted, reason = self._submit_callback(str(event_type), file_path)
         except Exception as error:
             logger.warning(
-                f"Failed to queue {event_type} event for {file_path}: {error}"
+                f"Failed to submit {event_type} event for {file_path}: {error}"
             )
             self._record_queue_result(
-                event_type,
-                file_path,
-                False,
-                type(error).__name__,
+                event_type, file_path, False, type(error).__name__
             )
+            return
+        self._record_queue_result(event_type, file_path, accepted, reason)
 
     def _record_queue_result(
         self, event_type: str, file_path: Path, accepted: bool, reason: str | None
@@ -509,20 +341,5 @@ class SimpleEventHandler:
         try:
             if self._filtered_event_callback:
                 self._filtered_event_callback(event_type, file_path)
-        except Exception:
-            pass
-
-    def _record_rejected_event(self, event_type: str, file_path: Path) -> None:
-        """Record an event rejected where it arrived: a source event, filtered.
-
-        Recorded after the decision, at the same point in the event stream, so
-        the owner sees the events in the order they arrived.
-        """
-        if self._excluded_event_callback is None:
-            self._record_source_event(event_type, file_path)
-            self._record_filtered_event(event_type, file_path)
-            return
-        try:
-            self._excluded_event_callback(event_type, file_path)
         except Exception:
             pass

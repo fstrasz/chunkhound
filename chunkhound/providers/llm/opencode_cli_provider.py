@@ -14,7 +14,6 @@ Note: This provider is configured for vanilla LLM behavior:
 import asyncio
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -426,35 +425,6 @@ class OpenCodeCLIProvider(BaseCLIProvider):
 
         return _JSONParseResult(action="success", text="".join(text_parts).strip())
 
-    async def _kill_process_tree(
-        self, process: asyncio.subprocess.Process, *, pgid: int | None = None
-    ) -> None:
-        """Terminate an opencode subprocess and its descendants."""
-        if sys.platform == "win32":
-            await terminate_cli_process(process)
-            return
-
-        process_group_id = pgid if pgid is not None else process.pid
-        try:
-            os.killpg(process_group_id, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except (asyncio.TimeoutError, ProcessLookupError):
-            pass
-
-        try:
-            os.killpg(process_group_id, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except (asyncio.TimeoutError, ProcessLookupError):
-            pass
-
     async def _run_single_attempt(
         self,
         message: str,
@@ -579,7 +549,7 @@ class OpenCodeCLIProvider(BaseCLIProvider):
                 )
             return _PhaseResult(action="success", output=output, attempts_used=1)
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             cmd_ctx = self._describe_command_context(model=model, use_json=use_json)
             error = RuntimeError(
                 f"OpenCode CLI command timed out after {request_timeout}s ({cmd_ctx})"
@@ -597,7 +567,7 @@ class OpenCodeCLIProvider(BaseCLIProvider):
 
         finally:
             if cleanup_required and process is not None:
-                await self._kill_process_tree(process, pgid=captured_process_pid)
+                await terminate_cli_process(process, pgid=captured_process_pid)
 
     async def _try_phase(
         self,

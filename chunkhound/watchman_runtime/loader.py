@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import http.client
-import importlib.abc
 import importlib.resources
 import io
 import json
@@ -22,6 +21,7 @@ import zipfile
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath
 from platform import machine as current_machine
 from platform import system as current_system
@@ -31,12 +31,8 @@ from typing import Literal, cast
 # the isolated build environment, where chunkhound.core's package __init__ (and its
 # runtime-only parser dependencies) are unavailable.
 from chunkhound.utils.cache_paths import platform_cache_root
+from chunkhound.utils.file_lock import acquire_file_lock, release_file_lock
 from chunkhound.utils.python_command import python_module_command
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 _RUNTIME_PACKAGE = "chunkhound.watchman_runtime"
 _PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -201,7 +197,7 @@ def _normalize_platform_key(
     return normalized_system, normalized_machine
 
 
-def _resource(relative_path: PurePosixPath) -> importlib.abc.Traversable:
+def _resource(relative_path: PurePosixPath) -> Traversable:
     return importlib.resources.files(_RUNTIME_PACKAGE).joinpath(*relative_path.parts)
 
 
@@ -1032,7 +1028,7 @@ def _ensure_downloaded_source_archive(source: WatchmanRuntimeSource) -> Path:
     return archive_path
 
 
-def _iter_ar_members(archive_path: Path) -> Generator[tuple[str, bytes], None, None]:
+def _iter_ar_members(archive_path: Path) -> Generator[tuple[str, bytes]]:
     payload = archive_path.read_bytes()
     if not payload.startswith(_AR_GLOBAL_HEADER):
         raise RuntimeError(f"Unsupported ar archive header: {archive_path}")
@@ -1320,38 +1316,18 @@ def _remove_runtime_tree(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _acquire_runtime_lock(handle: io.BufferedRandom) -> None:
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(b"0")
-        handle.flush()
-    handle.seek(0)
-    if os.name == "nt":
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-
-
-def _release_runtime_lock(handle: io.BufferedRandom) -> None:
-    handle.seek(0)
-    if os.name == "nt":
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 @contextmanager
 def _locked_runtime_hydration_root(
     destination_root: Path,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     lock_path = destination_root.with_name(f"{destination_root.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
-        _acquire_runtime_lock(handle)
+        acquire_file_lock(handle)
         try:
             yield
         finally:
-            _release_runtime_lock(handle)
+            release_file_lock(handle)
 
 
 def _stage_hydrated_runtime_tree(

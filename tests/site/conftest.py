@@ -1,4 +1,3 @@
-import json
 import os
 import shutil
 import subprocess
@@ -44,6 +43,8 @@ def _require_site_toolchain() -> None:
     missing = []
     if shutil.which("npm") is None:
         missing.append("npm")
+    if shutil.which("uv") is None:
+        missing.append("uv")
     if version is None:
         missing.append("Node >=22.18")
     elif version < _SITE_NODE_MIN:
@@ -101,11 +102,3 @@ def built_site() -> None:
             f"Build succeeded but {DIST / 'index.html'} was not produced"
         )
 
-
-@pytest.fixture(scope="session")
-def generated_contributors(built_site: None) -> dict:
-    """The receipt the build read; gitignored, so dist reuse needs it supplied."""
-    path = ROOT / "site" / "src" / "lib" / "contributors.json"
-    if not path.exists():
-        skip_or_fail(f"Contributor provenance needs {path}; run the site build.")
-    return json.loads(path.read_text(encoding="utf-8"))

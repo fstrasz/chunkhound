@@ -8,7 +8,7 @@ variables, config files, CLI arguments).
 
 import argparse
 import os
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, Literal, assert_never, get_args
 
 from pydantic import (
     Field,
@@ -26,7 +26,6 @@ from pydantic_settings import (
     SecretsSettingsSource,
     SettingsConfigDict,
 )
-from typing_extensions import assert_never
 
 from chunkhound.core.config.claude_model_resolution import (
     CLAUDE_HAIKU_SENTINEL,
@@ -128,6 +127,7 @@ NO_KEY_PROVIDERS: tuple[str, ...] = (
     "claude-code-cli",
     "codex-cli",
     "opencode-cli",
+    "antigravity-cli",
 )
 
 LLMProviderLiteral = Literal[
@@ -151,7 +151,28 @@ LLMProviderLiteral = Literal[
     "cheapaimodel",
     "uberllm",
     "aigrow",
+    "teamorouter",
+    "llmtr",
+    "morse",
+    "infer",
+    "airub",
+    "kunavo",
+    "bf16",
+    "worldrouter",
+    "atlara",
+    "hopscotch",
+    "sidehop",
+    "flatkey",
+    "gmicloud",
+    "xindu",
+    "fluence",
+    "haryai",
+    "voight",
+    "nodecode",
+    "aiapi-network",
     "opencode-cli",
+    "antigravity-cli",
+    "truefoundry",
 ]
 
 _PROVIDER_CHOICES: list[str] = list(get_args(LLMProviderLiteral))
@@ -200,7 +221,28 @@ CLI_PROVIDER_CHOICES = (
     "cheapaimodel",
     "uberllm",
     "aigrow",
+    "teamorouter",
+    "llmtr",
+    "morse",
+    "infer",
+    "airub",
+    "kunavo",
+    "bf16",
+    "worldrouter",
+    "atlara",
+    "hopscotch",
+    "sidehop",
+    "flatkey",
+    "gmicloud",
+    "xindu",
+    "fluence",
+    "haryai",
+    "voight",
+    "nodecode",
+    "aiapi-network",
     "opencode-cli",
+    "antigravity-cli",
+    "truefoundry",
 )
 
 
@@ -215,6 +257,27 @@ def _parse_llm_provider_arg(value: str) -> str:
             f"invalid choice: {value!r} (choose from {allowed})"
         )
     return normalized
+
+
+def parse_oauth_option_args(items: list[str]) -> dict[str, str]:
+    """Parse repeated ``KEY=VALUE`` ``--llm-oauth-option`` flags into a mapping.
+
+    The value may contain ``=`` (URLs with query strings), so only the first
+    separator splits key from value.
+
+    Public because the ``chunkhound auth`` CLI parses the same ``--llm-oauth-option``
+    flags and must not reach into a private helper.
+    """
+    options: dict[str, str] = {}
+    for item in items:
+        key, separator, value = item.partition("=")
+        key = key.strip()
+        if not separator or not key:
+            raise ValueError(
+                f"--llm-oauth-option expects KEY=VALUE, got {item!r}"
+            )
+        options[key] = value
+    return options
 
 
 class LLMConfig(BaseSettings):
@@ -314,6 +377,12 @@ class LLMConfig(BaseSettings):
             "Default reasoning effort forwarded to codex-cli, grok, openai, "
             "and opencode-cli providers"
         ),
+        json_schema_extra={
+            "docs": (
+                "Default reasoning effort for Codex/OpenAI: `minimal`, `low`, "
+                "`medium`, `high`, `xhigh`"
+            )
+        },
     )
     codex_reasoning_effort_utility: ReasoningEffortLiteral | None = Field(
         default=None,
@@ -341,6 +410,13 @@ class LLMConfig(BaseSettings):
             "when the wrapper uses the file flag or Claude Code is older "
             "than 2.0.34. Ignored by every other provider."
         ),
+        json_schema_extra={
+            "docs": (
+                "`file` or `inline`. One mode cannot fit every machine: `file` stays "
+                "off `cmd.exe` and beside a wrapper's `--append-system-prompt`; "
+                "`inline` is for a file-flag wrapper or Claude Code older than 2.0.34."
+            )
+        },
     )
     claude_temp_dir: str | None = Field(
         default=None,
@@ -351,6 +427,12 @@ class LLMConfig(BaseSettings):
             "Set this for a special case such as Docker or a limited user. "
             "Ignored by every other provider."
         ),
+        json_schema_extra={
+            "docs": (
+                "Optional override for the Claude instruction file, MCP config file "
+                "and settings file, such as Docker or a limited user."
+            )
+        },
     )
 
     map_hyde_provider: LLMProviderLiteral | None = Field(
@@ -375,30 +457,6 @@ class LLMConfig(BaseSettings):
         default=None,
         description=(
             "Reasoning effort override for Code Mapper HyDE planning. "
-            "Unset means no role-specific effort override."
-        ),
-    )
-
-    autodoc_cleanup_provider: LLMProviderLiteral | None = Field(
-        default=None,
-        description=(
-            "Override provider for AutoDoc LLM cleanup. "
-            "Falls back to the synthesis provider when unset."
-        ),
-    )
-
-    autodoc_cleanup_model: str | None = Field(
-        default=None,
-        description=(
-            "Override model for AutoDoc LLM cleanup. "
-            "Falls back to the synthesis model when unset."
-        ),
-    )
-
-    autodoc_cleanup_reasoning_effort: ReasoningEffortLiteral | None = Field(
-        default=None,
-        description=(
-            "Reasoning effort override for AutoDoc LLM cleanup. "
             "Unset means no role-specific effort override."
         ),
     )
@@ -464,6 +522,13 @@ class LLMConfig(BaseSettings):
             "xhigh on Opus 4.7/4.8. high is the API default; Sonnet 4.6 "
             "recommends medium."
         ),
+        json_schema_extra={
+            "docs": (
+                "Token-usage effort: `low`, `medium`, `high`, `xhigh`, `max`. `xhigh` "
+                "is Opus 4.7/4.8 only; `max` is Opus 4.6+. Unsupported levels are "
+                "dropped with a warning."
+            )
+        },
     )
 
     # Anthropic Prompt Caching (opt-in, ephemeral)
@@ -484,6 +549,12 @@ class LLMConfig(BaseSettings):
             "each hit. Use '1h' (2x write cost) for workloads that reuse the "
             "same prefix less often than every 5 minutes."
         ),
+        json_schema_extra={
+            "docs": (
+                "Prompt-cache TTL such as `1h`. `null` uses the API default of 5 "
+                "minutes."
+            )
+        },
     )
 
     # Anthropic Task Budgets (beta, Opus 4.7 only)
@@ -496,6 +567,12 @@ class LLMConfig(BaseSettings):
             "is visible to the model so it can pace itself. Min 20000. Leave "
             "unset for open-ended work where quality matters over throughput."
         ),
+        json_schema_extra={
+            "docs": (
+                "Advisory agentic-loop token budget (beta). Opus 4.7/4.8 only; minimum "
+                "20000."
+            )
+        },
     )
 
     # Anthropic Context Management
@@ -505,6 +582,9 @@ class LLMConfig(BaseSettings):
             "Enable automatic context management "
             "(tool result and thinking block clearing)"
         ),
+        json_schema_extra={
+            "docs": "Automatic clearing of tool results and thinking blocks (beta)."
+        },
     )
 
     anthropic_clear_thinking_keep_turns: int | None = Field(
@@ -551,6 +631,12 @@ class LLMConfig(BaseSettings):
             "When set, forwarded as ``ThinkingConfig(thinking_budget=...)`` "
             "to the Google Gen AI SDK."
         ),
+        json_schema_extra={
+            "docs": (
+                "Fixed thinking token budget for Gemini 2.5+ models. Forwarded to the "
+                "Google Gen AI SDK as `thinking_budget`."
+            )
+        },
     )
 
     api_key: SecretStr | None = Field(
@@ -572,11 +658,28 @@ class LLMConfig(BaseSettings):
         ),
     )
 
-    # Internal settings
-    timeout: int = Field(
-        default=DEFAULT_LLM_TIMEOUT, description="Internal timeout for LLM calls"
+    # Authentication method (static key, or an interactive OAuth provider)
+    auth_method: Literal["api_key", "oauth"] = Field(
+        default="api_key",
+        description=(
+            "How the LLM provider authenticates: 'api_key' (default, unchanged) "
+            "or 'oauth' (silent token refresh from a stored login). Applies to "
+            "the whole llm section."
+        ),
     )
-    max_retries: int = Field(default=3, description="Internal max retries")
+    oauth_options: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Provider-specific OAuth settings, for example control_plane_url, "
+            "tenant and verification_hosts. Only used when auth_method is 'oauth'."
+        ),
+    )
+
+    # LLM request settings
+    timeout: int = Field(
+        default=DEFAULT_LLM_TIMEOUT, description="LLM request timeout in seconds"
+    )
+    max_retries: int = Field(default=3, description="Max retry attempts on failure")
     supports_structured_outputs: bool | None = Field(
         default=None,
         description=(
@@ -591,6 +694,12 @@ class LLMConfig(BaseSettings):
             "Use exact legacy synthesis output limits instead of provider-managed "
             "output limits"
         ),
+        json_schema_extra={
+            "docs": (
+                "Restore the exact legacy numeric output limits for research synthesis "
+                "instead of provider-managed limits."
+            )
+        },
     )
     output_limit_fallback: Annotated[StrictInt, Field(gt=0)] = Field(
         default=64_000,
@@ -598,6 +707,12 @@ class LLMConfig(BaseSettings):
             "Output-token limit used for provider-managed synthesis when the "
             "selected provider cannot authoritatively omit or declare a limit"
         ),
+        json_schema_extra={
+            "docs": (
+                "Positive output-token fallback used when a synthesis provider cannot "
+                "authoritatively omit a limit or declare one."
+            )
+        },
     )
 
     @model_validator(mode="before")
@@ -611,13 +726,64 @@ class LLMConfig(BaseSettings):
             "utility_provider",
             "synthesis_provider",
             "map_hyde_provider",
-            "autodoc_cleanup_provider",
         )
         for field in provider_fields:
             v = data.get(field)
             if isinstance(v, str) and v.lower() in REMOVED_PROVIDERS:
                 raise ValueError(f"{REMOVED_PROVIDERS[v.lower()]} (found in '{field}')")
         return data
+
+    @model_validator(mode="after")
+    def validate_auth_method(self) -> "LLMConfig":
+        """Reject contradictory api_key / OAuth settings when the config loads.
+
+        The check runs on the final merged config, so a stray
+        ``CHUNKHOUND_LLM_API_KEY`` or ``--llm-api-key`` combined with
+        ``auth_method: "oauth"`` from a file is an error here, before any
+        network call. ``resolve_auth`` repeats it for configs built outside the
+        normal loader.
+        """
+        from chunkhound.auth.resolve import api_key_env_var, validate_auth_settings
+
+        validate_auth_settings(
+            section="llm",
+            auth_method=self.auth_method,
+            api_key=self.api_key,
+            oauth_options=self.oauth_options,
+            api_key_source=(
+                api_key_env_var("llm") if os.getenv(api_key_env_var("llm")) else None
+            ),
+            provider=self.provider,
+            base_url=self.base_url,
+        )
+        if self.auth_method == "oauth":
+            self._validate_oauth_roles()
+        return self
+
+    def _validate_oauth_roles(self) -> None:
+        """OAuth applies to the whole ``llm`` section, for every role.
+
+        A section cannot mix an OAuth provider with an API-key provider: the two
+        need different credentials, and one shared ``base_url``/``api_key``
+        cannot serve both. Such a mix is rejected with a clear message rather
+        than guessed at (the Phase-1 section limit). Whether the provider itself
+        can carry an OAuth token is checked by the shared
+        :func:`chunkhound.auth.resolve.validate_auth_settings`, which also binds
+        the gateway to its identity provider.
+        """
+        for role, override in (
+            ("utility", self.utility_provider),
+            ("synthesis", self.synthesis_provider),
+            ("map_hyde", self.map_hyde_provider),
+        ):
+            if override is not None and override != self.provider:
+                raise ValueError(
+                    "auth_method 'oauth' applies to the whole llm section, but "
+                    f"{role}_provider is {override!r} while provider is "
+                    f"{self.provider!r}. A section cannot mix an OAuth provider "
+                    "with an API-key provider; set auth_method to 'api_key', or "
+                    "use one OAuth provider for every role."
+                )
 
     @field_validator("base_url")
     def validate_base_url(cls, v: str | None) -> str | None:  # noqa: N805
@@ -670,11 +836,6 @@ class LLMConfig(BaseSettings):
 
         for role, role_provider, role_model in (
             ("map_hyde", self.map_hyde_provider, self.map_hyde_model),
-            (
-                "autodoc_cleanup",
-                self.autodoc_cleanup_provider,
-                self.autodoc_cleanup_model,
-            ),
         ):
             if (
                 role_provider is not None
@@ -698,11 +859,6 @@ class LLMConfig(BaseSettings):
                 "map_hyde",
                 self.map_hyde_provider or resolved_synthesis_provider,
                 self.map_hyde_model or self.synthesis_model,
-            ),
-            (
-                "autodoc_cleanup",
-                self.autodoc_cleanup_provider or resolved_synthesis_provider,
-                self.autodoc_cleanup_model or self.synthesis_model,
             ),
         ):
             if provider_name != "opencode-cli":
@@ -728,7 +884,7 @@ class LLMConfig(BaseSettings):
 
     def _validate_reasoning_effort_values(self) -> None:
         """Validate provider-specific reasoning effort values for each role."""
-        for role in ("utility", "synthesis", "map_hyde", "autodoc_cleanup"):
+        for role in ("utility", "synthesis", "map_hyde"):
             resolved_provider, _resolved_model, effort = self._resolve_role_config(role)
             if (
                 resolved_provider == "openai"
@@ -757,8 +913,7 @@ class LLMConfig(BaseSettings):
         without manual duplication (fix M2).
 
         Args:
-            role: One of ``"utility"``, ``"synthesis"``, ``"map_hyde"``,
-                or ``"autodoc_cleanup"``.
+            role: One of ``"utility"``, ``"synthesis"``, or ``"map_hyde"``.
 
         Returns:
             Tuple of ``(provider, model, reasoning_effort)`` where
@@ -786,15 +941,6 @@ class LLMConfig(BaseSettings):
             )
             # map_hyde does not inherit codex_reasoning_effort (by design)
             effort = self.map_hyde_reasoning_effort
-        elif role == "autodoc_cleanup":
-            provider = self.autodoc_cleanup_provider or resolved_synthesis_provider
-            model = (
-                self.autodoc_cleanup_model
-                or self.synthesis_model
-                or self._get_default_models_for(provider)[1]
-            )
-            # autodoc_cleanup does not inherit codex_reasoning_effort (by design)
-            effort = self.autodoc_cleanup_reasoning_effort
         else:
             raise ValueError(f"Unknown role: {role}")
 
@@ -808,12 +954,12 @@ class LLMConfig(BaseSettings):
         "codex_reasoning_effort_utility",
         "codex_reasoning_effort_synthesis",
         "map_hyde_reasoning_effort",
-        "autodoc_cleanup_reasoning_effort",
         "anthropic_effort",
         "anthropic_thinking_mode",
         "anthropic_thinking_display",
         "anthropic_cache_ttl",
         "gemini_thinking_level",
+        "auth_method",
         mode="before",
     )
     def _normalize_string_fields(cls, v: str | None) -> str | None:  # noqa: N805
@@ -887,7 +1033,25 @@ class LLMConfig(BaseSettings):
             "max_retries": self.max_retries,
         }
 
-        if self.api_key and provider not in NO_KEY_PROVIDERS:
+        if self.auth_method == "oauth":
+            # OAuth applies to the whole llm section, and only OpenAI-compatible
+            # providers can carry a per-request bearer token (the openai SDK
+            # accepts an async callable for api_key and calls it per request, so
+            # a rotated token needs no client rebuild).
+            if provider not in OPENAI_COMPATIBLE_LLM_PROVIDERS:
+                raise ConfigurationError(
+                    config_key="llm.auth_method",
+                    reason=(
+                        f"auth_method 'oauth' applies to the whole llm section, "
+                        f"but provider {provider!r} does not support OAuth in this "
+                        "phase. Set auth_method to 'api_key', or use an OAuth "
+                        "provider for every role."
+                    ),
+                )
+            from chunkhound.auth.resolve import resolve_auth
+
+            config["api_key"] = resolve_auth(self).get_token
+        elif self.api_key and provider not in NO_KEY_PROVIDERS:
             config["api_key"] = self.api_key.get_secret_value()
 
         if base_url := self._base_url_for_provider(provider):
@@ -941,12 +1105,11 @@ class LLMConfig(BaseSettings):
     def get_provider_config_for_role(self, role: str) -> dict[str, Any]:
         """Resolve a single role to the exact provider config used at runtime.
 
-        Centralises role resolution so that consumers (autodoc_cleanup,
-        code_mapper, get_provider_configs) never duplicate the fallback chain.
+        Centralises role resolution so that consumers (code_mapper,
+        get_provider_configs) never duplicate the fallback chain.
 
         Args:
-            role: One of ``"utility"``, ``"synthesis"``, ``"map_hyde"``,
-                or ``"autodoc_cleanup"``.
+            role: One of ``"utility"``, ``"synthesis"``, or ``"map_hyde"``.
 
         Returns:
             dict with keys ``provider``, ``model``, and optionally
@@ -1034,6 +1197,8 @@ class LLMConfig(BaseSettings):
             # OpenCode CLI: No universal default — model depends on user config.
             # User must set model in provider/model format.
             return ("", "")
+        elif provider == "antigravity-cli":
+            return ("gemini-3.5-flash", "gemini-3.1-pro")
         else:
             # Type-level exhaustiveness check — mypy will flag if a new
             # LLMProviderLiteral variant is added without a matching branch.
@@ -1078,16 +1243,12 @@ class LLMConfig(BaseSettings):
             return resolved_synth
         if role == "map_hyde":
             return self.map_hyde_provider or resolved_synth
-        if role == "autodoc_cleanup":
-            return self.autodoc_cleanup_provider or resolved_synth
         raise ValueError(f"Unknown LLM role: {role}")
 
     def _role_uses_synthesis_provider_fallback(self, role: str) -> bool:
         """Return whether a role falls back to synthesis provider settings."""
         if role == "map_hyde":
             return self.map_hyde_provider is None
-        if role == "autodoc_cleanup":
-            return self.autodoc_cleanup_provider is None
         return False
 
     def _explicit_model_for_role(self, role: str) -> str | None:
@@ -1103,8 +1264,6 @@ class LLMConfig(BaseSettings):
             return self.synthesis_model or self.model or None
         if role == "map_hyde":
             return self.map_hyde_model or None
-        if role == "autodoc_cleanup":
-            return self.autodoc_cleanup_model or None
         raise ValueError(f"Unknown LLM role: {role}")
 
     def _configured_model_for_role(self, role: str) -> str | None:
@@ -1188,7 +1347,12 @@ class LLMConfig(BaseSettings):
         The current config model has a single top-level base_url shared by
         OpenAI-compatible roles. Non-OpenAI-compatible providers ignore it.
         """
-        if provider in {"claude-code-cli", "codex-cli", "opencode-cli"}:
+        if provider in {
+            "claude-code-cli",
+            "codex-cli",
+            "opencode-cli",
+            "antigravity-cli",
+        }:
             return False
         if provider in OPENAI_COMPATIBLE_LLM_PROVIDERS:
             return is_official_openai_endpoint(self._base_url_for_provider(provider))
@@ -1207,7 +1371,11 @@ class LLMConfig(BaseSettings):
         """Get missing config for a specific set of roles."""
         missing: list[str] = []
 
-        if any(
+        if self.auth_method == "oauth":
+            oauth_missing = self._oauth_credential_missing()
+            if oauth_missing:
+                missing.append(oauth_missing)
+        elif any(
             self._provider_requires_api_key(self._resolved_provider_for_role(role))
             for role in roles
         ):
@@ -1250,6 +1418,27 @@ class LLMConfig(BaseSettings):
 
         return missing
 
+    def _oauth_credential_missing(self) -> str | None:
+        """Return a message when OAuth is selected but no credential is stored.
+
+        This is a synchronous, file-only check: it answers "has the user logged
+        in?" and never triggers a network refresh, so an availability check can
+        run in any command without side effects.
+        """
+        from chunkhound.auth.resolve import (
+            oauth_provider_for_gateway,
+            token_store_path,
+        )
+        from chunkhound.auth.token_store import TokenStore
+
+        provider = oauth_provider_for_gateway(self.provider)
+        if not TokenStore(token_store_path(provider)).has_credential():
+            return (
+                f"stored OAuth credential for '{provider}' "
+                f"(run `chunkhound auth login {provider}`)"
+            )
+        return None
+
     def get_missing_config(self) -> list[str]:
         """
         Get list of missing required configuration.
@@ -1258,7 +1447,7 @@ class LLMConfig(BaseSettings):
             List of missing configuration parameter names
         """
         return self.get_missing_config_for_roles(
-            ("utility", "synthesis", "map_hyde", "autodoc_cleanup")
+            ("utility", "synthesis", "map_hyde")
         )
 
     @classmethod
@@ -1307,6 +1496,26 @@ class LLMConfig(BaseSettings):
             type=_parse_llm_provider_arg,
             metavar="{" + ",".join(CLI_PROVIDER_CHOICES) + "}",
             help="Default LLM provider for both roles",
+        )
+
+        parser.add_argument(
+            "--llm-auth-method",
+            choices=["api_key", "oauth"],
+            help=(
+                "LLM authentication method for the whole llm section: "
+                "api_key (default) or oauth"
+            ),
+        )
+
+        parser.add_argument(
+            "--llm-oauth-option",
+            action="append",
+            default=None,
+            metavar="KEY=VALUE",
+            help=(
+                "Provider-specific OAuth option, repeatable (for example "
+                "control_plane_url=https://ctrl.example.com)"
+            ),
         )
 
         parser.add_argument(
@@ -1390,25 +1599,6 @@ class LLMConfig(BaseSettings):
             choices=["minimal", "low", "medium", "high", "xhigh"],
             help=(
                 "Override reasoning effort for Code Mapper HyDE planning "
-                "(openai and grok exclude xhigh)"
-            ),
-        )
-
-        parser.add_argument(
-            "--llm-autodoc-cleanup-provider",
-            type=_parse_llm_provider_arg,
-            metavar="{" + ",".join(CLI_PROVIDER_CHOICES) + "}",
-            help="Override provider for AutoDoc LLM cleanup (falls back to synthesis)",
-        )
-        parser.add_argument(
-            "--llm-autodoc-cleanup-model",
-            help="Override model for AutoDoc LLM cleanup (falls back to synthesis)",
-        )
-        parser.add_argument(
-            "--llm-autodoc-cleanup-reasoning-effort",
-            choices=["minimal", "low", "medium", "high", "xhigh"],
-            help=(
-                "Override reasoning effort for AutoDoc LLM cleanup "
                 "(openai and grok exclude xhigh)"
             ),
         )
@@ -1512,6 +1702,8 @@ class LLMConfig(BaseSettings):
                 config["ssl_verify"] = ssl_verify
         if provider := os.getenv("CHUNKHOUND_LLM_PROVIDER"):
             config["provider"] = provider
+        if auth_method := os.getenv("CHUNKHOUND_LLM_AUTH_METHOD"):
+            config["auth_method"] = auth_method.strip().lower()
         if model := os.getenv("CHUNKHOUND_LLM_MODEL"):
             config["model"] = model
         if u_provider := os.getenv("CHUNKHOUND_LLM_UTILITY_PROVIDER"):
@@ -1558,15 +1750,6 @@ class LLMConfig(BaseSettings):
             config["map_hyde_model"] = map_hyde_model
         if map_hyde_effort := os.getenv("CHUNKHOUND_LLM_MAP_HYDE_REASONING_EFFORT"):
             config["map_hyde_reasoning_effort"] = map_hyde_effort.strip().lower()
-
-        if cleanup_provider := os.getenv("CHUNKHOUND_LLM_AUTODOC_CLEANUP_PROVIDER"):
-            config["autodoc_cleanup_provider"] = cleanup_provider
-        if cleanup_model := os.getenv("CHUNKHOUND_LLM_AUTODOC_CLEANUP_MODEL"):
-            config["autodoc_cleanup_model"] = cleanup_model
-        if cleanup_effort := os.getenv(
-            "CHUNKHOUND_LLM_AUTODOC_CLEANUP_REASONING_EFFORT"
-        ):
-            config["autodoc_cleanup_reasoning_effort"] = cleanup_effort.strip().lower()
 
         def _bool_env(name: str) -> bool | None:
             raw = os.getenv(name)
@@ -1658,6 +1841,11 @@ class LLMConfig(BaseSettings):
             overrides["ssl_verify"] = args.llm_ssl_verify
         if hasattr(args, "llm_provider") and args.llm_provider:
             overrides["provider"] = args.llm_provider
+        if hasattr(args, "llm_auth_method") and args.llm_auth_method:
+            overrides["auth_method"] = args.llm_auth_method
+        oauth_option_args = getattr(args, "llm_oauth_option", None)
+        if oauth_option_args:
+            overrides["oauth_options"] = parse_oauth_option_args(oauth_option_args)
         if hasattr(args, "llm_utility_provider") and args.llm_utility_provider:
             overrides["utility_provider"] = args.llm_utility_provider
         if hasattr(args, "llm_synthesis_provider") and args.llm_synthesis_provider:
@@ -1703,24 +1891,6 @@ class LLMConfig(BaseSettings):
             and args.llm_map_hyde_reasoning_effort
         ):
             overrides["map_hyde_reasoning_effort"] = args.llm_map_hyde_reasoning_effort
-
-        if (
-            hasattr(args, "llm_autodoc_cleanup_provider")
-            and args.llm_autodoc_cleanup_provider
-        ):
-            overrides["autodoc_cleanup_provider"] = args.llm_autodoc_cleanup_provider
-        if (
-            hasattr(args, "llm_autodoc_cleanup_model")
-            and args.llm_autodoc_cleanup_model
-        ):
-            overrides["autodoc_cleanup_model"] = args.llm_autodoc_cleanup_model
-        if (
-            hasattr(args, "llm_autodoc_cleanup_reasoning_effort")
-            and args.llm_autodoc_cleanup_reasoning_effort
-        ):
-            overrides["autodoc_cleanup_reasoning_effort"] = (
-                args.llm_autodoc_cleanup_reasoning_effort
-            )
 
         anthropic_flag_map = {
             "llm_anthropic_thinking_enabled": "anthropic_thinking_enabled",

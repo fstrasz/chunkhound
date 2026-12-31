@@ -63,6 +63,7 @@ const state = () => ({
   bodyOverflow: doc.body.style.overflow || '',
   active: activeName(),
   inert: inertTargets.map((t) => [t.inert, t.getAttribute('aria-hidden')]),
+  faqLink: !!panel.querySelector('a[href="/docs/faq/"]'),
 });
 """
 
@@ -77,7 +78,8 @@ _OPEN = {
     "panelOpen": True,
     "bodyOverflow": "hidden",
     "active": "filter",
-    "inert": [[True, "true"]] * 5,
+    "inert": [[True, "true"]] * 4,
+    "faqLink": True,
 }
 
 _CLOSED = {
@@ -91,7 +93,8 @@ _CLOSED = {
     "panelOpen": False,
     "bodyOverflow": "",
     "active": "toggle",
-    "inert": [[False, None]] * 5,
+    "inert": [[False, None]] * 4,
+    "faqLink": True,
 }
 
 

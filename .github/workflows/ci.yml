@@ -10,13 +10,83 @@ on:
 permissions:
   contents: read
 
-# Every main push must finish its own validation/release path. A shared group
-# replaces pending runs even with cancel-in-progress disabled.
+# PR runs are grouped by ref, so a newer push cancels the superseded one. The
+# run_id group keeps every main push (and every merge-queue run) on its own
+# path, since a shared group replaces pending runs even with
+# cancel-in-progress disabled.
 concurrency:
-  group: ci-${{ github.run_id }}
-  cancel-in-progress: false
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # GitHub bills macOS minutes at 10x, so the macOS test shards and the macOS
+  # native workflow only run on PRs that touch macOS-sensitive paths. Pushes to
+  # main, merge-queue runs and manual dispatches always run them: main is the
+  # last gate before an alpha is published.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.filter.outputs.macos }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # the diff needs the PR base commit
+      - name: Detect macOS-sensitive changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            # main pushes, the merge queue and manual dispatches always run macOS.
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A silent false here would skip macOS on every PR, so a base ref that
+          # cannot be resolved fails the job instead.
+          git fetch --no-tags origin "$BASE_REF"
+          base="$(git merge-base "origin/$BASE_REF" HEAD)"
+          macos_paths=(
+            'src/**'
+            'build.rs'
+            'Cargo.toml'
+            'Cargo.lock'
+            'chunkhound_native/**'
+            'chunkhound/services/realtime/**'
+            'chunkhound/services/realtime_path_filter.py'
+            'chunkhound/watchman_runtime/**'
+            'chunkhound/utils/ignore_engine.py'
+            'chunkhound/utils/gitignore_rules.py'
+            'chunkhound/utils/rust_ignore_matcher.py'
+            'scripts/install_native.py'
+            'scripts/copy_duckdb_runtime.py'
+            'Makefile'
+            'pyproject.toml'
+            'uv.lock'
+            '.github/**'
+            'tests/realtime/**'
+            'tests/ignore/**'
+          )
+          # `git diff --quiet` exits 0 when nothing under the pathspec changed
+          # and 1 when something did; anything else is a real error and must
+          # fail the job rather than read as "no macOS-sensitive changes".  A
+          # piped `... | grep -q .` cannot be used here: grep closes the pipe on
+          # its first match, so with `pipefail` a large diff can die of SIGPIPE
+          # and silently report macos=false.
+          diff_status=0
+          git diff --quiet "$base" HEAD -- "${macos_paths[@]}" || diff_status=$?
+          case "$diff_status" in
+            0) echo "macos=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "macos=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::git diff against $base failed (exit $diff_status)"
+              exit "$diff_status"
+              ;;
+          esac
+
   site-build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -26,26 +96,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0  # docs/site version resolution requires tags
-      - uses: actions/setup-node@v6
+      # Toolchain, version resolution, generate and build, shared with
+      # publish-site.yml so both workflows produce site/dist from one definition.
+      - uses: ./.github/actions/build-site
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: site/package-lock.json
-      - name: Resolve docs version
-        run: bash scripts/resolve_docs_version.sh
+          github-token: ${{ github.token }}
       - name: Export docs version as job output
         id: docs-version
         run: echo "docs_version=$CHUNKHOUND_DOCS_VERSION" >> "$GITHUB_OUTPUT"
-      - run: npm ci --prefix site
-      - run: npm run build --prefix site
-        env:
-          # Build-time contributor receipt; authenticated avoids the 60/h limit.
-          GITHUB_TOKEN: ${{ github.token }}
       - name: Record built docs version
         shell: bash
         run: printf '%s\n' "$CHUNKHOUND_DOCS_VERSION" > site/dist/docs-version.txt
-      - name: Create .nojekyll sentinel
-        run: touch site/dist/.nojekyll
       - uses: actions/upload-artifact@v4
         with:
           name: site-dist
@@ -56,13 +117,11 @@ jobs:
           path: site/src/lib/contributors.json
           if-no-files-found: error
 
+  # Linux only: the site is built and validated from Linux. Deployment lives in
+  # publish-site.yml.
   site-build-validation:
     needs: site-build
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-      fail-fast: false
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       CHUNKHOUND_DOCS_VERSION: ${{ needs.site-build.outputs.docs_version }}
@@ -70,32 +129,23 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0  # not needed for the docs version (taken from site-build); kept for parity with other jobs
-      - uses: actions/setup-node@v6
+      # Same shared build as site-build, but with the source checks on and version
+      # resolution off: it reuses the version resolved by site-build (env above).
+      # `generate:llms-txt --check` is intentionally not a separate step: the files
+      # it checks are gitignored and regenerated by the build's `prebuild`, so a
+      # post-build check only re-compares output to itself (content contracts live
+      # in tests/site/test_generate_llms_txt.py).
+      - uses: ./.github/actions/build-site
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: site/package-lock.json
-      - run: npm ci --prefix site
-      - run: npm run check --prefix site
-        env:
-          # precheck resolves generated sources (contributors.json).
-          GITHUB_TOKEN: ${{ github.token }}
-      # prepare:site runs inside `npm run build` via prebuild — no separate step.
-      - run: npm --prefix site run sync:readme-positioning -- --check
-      # `generate:llms-txt --check` is intentionally not a separate CI step: the
-      # files it checks are gitignored and already regenerated by `prebuild`
-      # (prepare:site), so a post-build check only re-compares output to itself.
-      # Content contracts live in tests/site/test_generate_llms_txt.py.
-      - run: npm run build --prefix site
-        env:
-          # Build-time contributor receipt; authenticated avoids the 60/h limit.
-          GITHUB_TOKEN: ${{ github.token }}
+          github-token: ${{ github.token }}
+          check: "true"
+          resolve-version: "false"
 
   tests:
-    needs: site-build
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS legs live in the path-gated tests-macos job below.
+        os: [ubuntu-latest, windows-latest]
         python: ["3.14"]
         split: [1, 2, 3]
         include:
@@ -103,11 +153,6 @@ jobs:
             job_timeout_minutes: 30
             pytest_timeout_minutes: 13
             pytest_timeout_seconds: 300
-            pytest_extra_args: "--reruns 2 --reruns-delay 5"
-          - os: macos-latest
-            job_timeout_minutes: 60
-            pytest_timeout_minutes: 20
-            pytest_timeout_seconds: 600
             pytest_extra_args: "--reruns 2 --reruns-delay 5"
           # Windows CI polling monitor occasionally misses second file write within
           # 45s window — retry individual flaky tests before failing the run.
@@ -119,8 +164,6 @@ jobs:
       fail-fast: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.job_timeout_minutes || 30 }}
-    env:
-      CHUNKHOUND_DOCS_VERSION: ${{ needs.site-build.outputs.docs_version }}
 
     steps:
       - name: Checkout code
@@ -134,41 +177,121 @@ jobs:
           opencode: "true"
 
       - name: Test collection check
-        run: uv run pytest tests/ --ignore=tests/site --collect-only -q --tb=no
+        run: >-
+          uv run python scripts/check_ci_shards.py
+          --shards 3 --output ci-evidence/collection -- tests/ --ignore=tests/site
 
       - name: Run tests
         id: tests
         continue-on-error: true
-        # Two retry layers serving different failure modes:
-        # - nick-fields/retry: restarts the whole pytest process on CI-level failures
-        #   (e.g. OOM, runner hiccup).
-        # - --reruns (pytest-rerunfailures): retries individual flaky tests within a
-        #   process, used on Windows where the file-monitor can miss writes transiently.
-        # timeout_minutes * max_attempts must stay below the job-level timeout.
-        # Site tests run in the separate `site-tests` job. Keeping
-        # --splitting-algorithm least_duration preserves the existing shard
-        # tie-breaking without the slow site cluster that forced it.
-        # --timeout activates the matrix keys below: ubuntu/macos 300s matches the
-        #   pyproject default; Windows relaxes per-test timeout 300→600 for its
-        #   slower file monitor.
-        # continue-on-error: a persistent failure doesn't fail the job by itself — the
-        # "Check flaky annotations" step below is the real gate, so the job stays green
-        # when every failure is annotated '# flaky: reason'.
         env:
           CHUNKHOUND_REQUIRE_OPENCODE: "1"
+        # The retry action restarts pytest on process-level failures; Windows
+        # keeps its existing individual-test retries. Do not add exclusions or
+        # new flaky annotations to make a timed-out shard appear successful.
+        # Budget setup + attempts * pytest + termination/retry + reporting,
+        # not only attempts * pytest, against the job timeout.
         uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08  # v3
         with:
           timeout_minutes: ${{ matrix.pytest_timeout_minutes || 13 }}
           max_attempts: 2
-          command: uv run pytest tests/ --ignore=tests/site -v --junit-xml=test-results.xml --splits 3 --group ${{ matrix.split }} --splitting-algorithm least_duration --timeout=${{ matrix.pytest_timeout_seconds || 300 }} ${{ matrix.pytest_extra_args || '' }}
+          command: >-
+            uv run python scripts/run_ci_attempt.py run
+            --evidence ci-evidence --results test-results.xml --
+            tests/ --ignore=tests/site -v
+            --ci-splits 3 --ci-group ${{ matrix.split }}
+            --timeout=${{ matrix.pytest_timeout_seconds || 300 }}
+            ${{ matrix.pytest_extra_args || '' }}
 
-      - name: Upload test results
+      - name: Upload test results and attempt evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-results-${{ matrix.os }}-py${{ matrix.python }}-split${{ matrix.split }}
-          path: test-results.xml
-          if-no-files-found: ignore
+          path: ci-evidence/
+          if-no-files-found: warn
+
+      - name: Require a completed test attempt
+        if: always()
+        # Exit status 0/1 only: collection errors, interrupts and killed
+        # attempts cannot use flaky relief.
+        run: uv run python scripts/run_ci_attempt.py require --evidence ci-evidence
+
+      - name: Check flaky annotations
+        if: steps.tests.outcome == 'failure'
+        run: uv run python scripts/check_flaky_annotations.py test-results.xml
+
+  # macOS test shards, path-gated on PRs by the `changes` job. A separate job
+  # (rather than a leg of the `tests` matrix) keeps the gate expressible as a
+  # job-level `if`, so a skipped run reports as "skipped" instead of vanishing
+  # from the checks list. Steps are kept in sync with the `tests` job.
+  tests-macos:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true'
+    strategy:
+      matrix:
+        os: [macos-latest]
+        python: ["3.14"]
+        split: [1, 2, 3]
+        include:
+          - os: macos-latest
+            job_timeout_minutes: 60
+            pytest_timeout_minutes: 20
+            pytest_timeout_seconds: 600
+            pytest_extra_args: "--reruns 2 --reruns-delay 5"
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.job_timeout_minutes || 30 }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # hatch-vcs derives the package version from git tags
+
+      - uses: ./.github/actions/ci-python-setup
+        with:
+          python-version: ${{ matrix.python }}
+          opencode: "true"
+
+      - name: Test collection check
+        run: >-
+          uv run python scripts/check_ci_shards.py
+          --shards 3 --output ci-evidence/collection -- tests/ --ignore=tests/site
+
+      - name: Run tests
+        id: tests
+        continue-on-error: true
+        env:
+          CHUNKHOUND_REQUIRE_OPENCODE: "1"
+        # See the `tests` job: the retry action restarts pytest on process-level
+        # failures; do not add exclusions or new flaky annotations to make a
+        # timed-out shard appear successful.
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08  # v3
+        with:
+          timeout_minutes: ${{ matrix.pytest_timeout_minutes || 13 }}
+          max_attempts: 2
+          command: >-
+            uv run python scripts/run_ci_attempt.py run
+            --evidence ci-evidence --results test-results.xml --
+            tests/ --ignore=tests/site -v
+            --ci-splits 3 --ci-group ${{ matrix.split }}
+            --timeout=${{ matrix.pytest_timeout_seconds || 300 }}
+            ${{ matrix.pytest_extra_args || '' }}
+
+      - name: Upload test results and attempt evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.os }}-py${{ matrix.python }}-split${{ matrix.split }}
+          path: ci-evidence/
+          if-no-files-found: warn
+
+      - name: Require a completed test attempt
+        if: always()
+        # Exit status 0/1 only: collection errors, interrupts and killed
+        # attempts cannot use flaky relief.
+        run: uv run python scripts/run_ci_attempt.py require --evidence ci-evidence
 
       - name: Check flaky annotations
         if: steps.tests.outcome == 'failure'
@@ -178,23 +301,19 @@ jobs:
     needs: site-build
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Linux only: the site is built and validated from Linux. Browser contracts
+        # launch real Chromium, so non-Linux browser and toolchain coverage is
+        # intentionally dropped, not equivalent.
+        os: [ubuntu-latest]
         python: ["3.14"]
         split: [1, 2, 3]
         include:
           # Browser contracts are heavier than unit tests: the retry wrapper needs
           # room to report a hung 700s test instead of killing the whole shard.
-          # ubuntu/macos: 2 attempts x 900s + 300s setup reserve = 2100s < 2400s.
+          # 2 attempts x 900s + 300s setup reserve = 2100s < 2400s.
           - os: ubuntu-latest
             job_timeout_minutes: 40
             pytest_timeout_minutes: 15
-          - os: macos-latest
-            job_timeout_minutes: 40
-            pytest_timeout_minutes: 15
-          - os: windows-latest
-            job_timeout_minutes: 60
-            pytest_timeout_minutes: 20
-            pytest_extra_args: "--reruns 2 --reruns-delay 5 --only-rerun AssertionError"
       fail-fast: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.job_timeout_minutes || 30 }}
@@ -219,7 +338,9 @@ jobs:
           printf 'CHUNKHOUND_DOCS_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
 
       - name: Test collection check
-        run: uv run pytest tests/site --collect-only -q --tb=no
+        run: >-
+          uv run python scripts/check_ci_shards.py
+          --shards 3 --output ci-evidence/collection -- tests/site
 
       - name: Run site tests
         id: site-tests
@@ -234,24 +355,41 @@ jobs:
         with:
           timeout_minutes: ${{ matrix.pytest_timeout_minutes || 13 }}
           max_attempts: 2
-          command: uv run pytest tests/site -v --junit-xml=site-test-results.xml --splits 3 --group ${{ matrix.split }} --splitting-algorithm least_duration --timeout=700 ${{ matrix.pytest_extra_args || '' }}
+          command: >-
+            uv run python scripts/run_ci_attempt.py run
+            --evidence ci-evidence --results site-test-results.xml --
+            tests/site -v --ci-splits 3 --ci-group ${{ matrix.split }}
+            --timeout=700
 
       - name: Upload site test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: site-test-results-${{ matrix.os }}-py${{ matrix.python }}-split${{ matrix.split }}
-          path: site-test-results.xml
-          if-no-files-found: ignore
+          path: ci-evidence/
+          if-no-files-found: warn
+
+      - name: Require a completed site test attempt
+        if: always()
+        run: uv run python scripts/run_ci_attempt.py require --evidence ci-evidence
 
       - name: Check flaky annotations
         if: steps.site-tests.outcome == 'failure'
         run: uv run python scripts/check_flaky_annotations.py site-test-results.xml
 
   rust-checks:
+    # Item C: Rust lint runs on Linux only -- rustfmt/clippy results do not
+    # depend on the host OS -- while `cargo test` is kept on Windows and macOS,
+    # since behavior there can differ.  This job is deliberately NOT
+    # path-gated: the macOS-sensitive output is keyed on macOS risk, and gating
+    # Windows `cargo test` on it would drop the Windows half on docs-only PRs
+    # while the macOS Rust tests keep running in native-dev-macos (`make
+    # rust-test`, which has no gate).  Every PR runs both.
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macos-latest is excluded to keep per-run macOS concurrency within
+        # runner caps; macOS Rust unit tests run in native-dev-macos instead.
+        os: [ubuntu-latest, windows-latest]
         include:
           - os: windows-latest
             job_timeout_minutes: 60
@@ -278,21 +416,55 @@ jobs:
         run: make rust-test
 
       # windows-latest runners don't reliably have GNU Make on PATH (MSYS2 ships
-      # on the image but isn't added to PATH) -- run the equivalent cargo
-      # commands directly. Keep in sync with Makefile's rust-check/rust-test.
-      - name: Rust lint (fmt + clippy) [Windows]
-        if: matrix.os == 'windows-latest'
-        env:
-          DUCKDB_DOWNLOAD_LIB: "1"
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-
+      # on the image but isn't added to PATH) -- run the equivalent cargo test
+      # directly. Keep in sync with Makefile's rust-test. Lint stays on Linux
+      # only: rustfmt/clippy results do not depend on the host OS, so running
+      # them on Windows only spends 2x-billed minutes.
       - name: Run Rust unit tests [Windows]
         if: matrix.os == 'windows-latest'
         env:
           DUCKDB_DOWNLOAD_LIB: "1"
         run: cargo test
+
+  # ignore_engine reads pathspec's compiled patterns, whose regex shape is not
+  # public API. The lock pins pathspec 0.12, so the tests job covers 0.12;
+  # this job runs the ignore tests on the newest 1.x, which is what a fresh
+  # install resolves. A pathspec release that changes the shape fails here.
+  pathspec-1x:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # hatch-vcs requires tags
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build Rust extension
+        uses: ./.github/actions/build-rust-extension
+
+      - name: Install newest pathspec 1.x over the lock
+        run: |
+          uv pip install "pathspec>=1,<2"
+          uv run --no-sync python -c "import pathspec; print('pathspec', pathspec.__version__)"
+
+      - name: Run ignore tests on pathspec 1.x
+        run: >
+          uv run --no-sync pytest
+          tests/ignore
+          tests/realtime/test_filter_consistency_realtime_cleanup.py
+          -v
 
   # ubuntu-24.04-arm has no track record in this project yet (added for the
   # chunkhound-native release wheel matrix) -- build+repair+smoke-import it on
@@ -320,9 +492,10 @@ jobs:
   # scripts/smoke_linux_wheel_install.sh:
   # - ubuntu:20.04 (glibc 2.31) proves the manylinux_2_31 floor at runtime
   #   (auditwheel repair enforces it statically during the build).
-  # - ubuntu:22.04 + its system Python 3.10 covers a common LTS user setup.
-  # Both are below the packaged Watchman payload's min_glibc, so both must
-  # default to the watchdog realtime backend.
+  # - ubuntu:22.04 (glibc 2.35) covers a common LTS host.
+  # Both install the supported Python through uv. Both are below the packaged
+  # Watchman payload's min_glibc, so both must default to the watchdog realtime
+  # backend.
   old-linux-wheel-smoke:
     needs: watchman-runtime-validation
     runs-on: ubuntu-latest
@@ -334,11 +507,11 @@ jobs:
           - name: Ubuntu 20.04 (glibc 2.31)
             image_var: UBUNTU_20_04_IMAGE
             apt_packages: ca-certificates curl
-            python: '3.12'
-          - name: Ubuntu 22.04 + Python 3.10
+            python: '3.14'
+          - name: Ubuntu 22.04 (glibc 2.35)
             image_var: UBUNTU_22_04_IMAGE
-            apt_packages: ca-certificates curl python3.10 python3.10-venv
-            python: /usr/bin/python3.10
+            apt_packages: ca-certificates curl
+            python: '3.14'
 
     steps:
       - name: Checkout code
@@ -376,7 +549,7 @@ jobs:
   # through the test matrix without multiplying this expensive build.
   native-dev-macos:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
@@ -404,7 +577,13 @@ jobs:
       - name: Run native development workflow
         run: make dev
 
+      - name: Run Rust unit tests
+        run: make rust-test
+
+      # The release workflow already builds and smokes the macOS wheel on every
+      # alpha; on PRs the cheap macOS signal is make dev + make rust-test.
       - name: Smoke-test repaired macOS native wheel
+        if: github.event_name != 'pull_request'
         uses: ./.github/actions/build-native-wheel
         with:
           skip-tag-version-patch: 'true'
@@ -423,9 +602,11 @@ jobs:
       - native-wheel-smoke-arm64
       - old-linux-wheel-smoke
       - native-dev-macos
+      - tests-macos
     # Forks, PRs, merge queues and dispatches never publish automatic alphas.
-    # Pages deployment and docs-site validation are intentionally not release
-    # prerequisites.
+    # Docs-site validation is intentionally not a release prerequisite, and the
+    # automatic alpha never republishes the docs: deployment lives in
+    # publish-site.yml, called from release.yml after a stable release.
     if: github.repository == 'chunkhound/chunkhound' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -462,68 +643,6 @@ jobs:
     with:
       automatic_alpha: true
       source_sha: ${{ github.sha }}
-
-  pages-artifact:
-    needs:
-      - site-build
-      - tests
-      - site-tests
-      - rust-checks
-      - site-build-validation
-      - watchman-rollout-gate
-      - native-wheel-smoke-arm64
-      - old-linux-wheel-smoke
-      - native-dev-macos
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Download tested site artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: site-dist
-          path: site/dist
-
-      - name: Upload GitHub Pages artifact
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: site/dist/
-
-  deploy:
-    needs: pages-artifact
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    # Pages may discard superseded pending deployments, never CI builds.
-    concurrency:
-      group: chunkhound-pages-deploy
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Check this is still the current main commit
-        id: current
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          TESTED_SHA: ${{ github.sha }}
-        run: |
-          current_sha=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-          if [[ "$current_sha" == "$TESTED_SHA" ]]; then
-            echo 'deploy=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'Skipping superseded Pages build'
-          fi
-      # The check is inside the deployment lock. A main push after this check
-      # can still briefly make Pages stale until the newer build deploys.
-      - id: deployment
-        if: steps.current.outputs.deploy == 'true'
-        uses: actions/deploy-pages@v5
 
   watchman-runtime-validation:
     strategy:
@@ -649,13 +768,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      # The watchman gate uses a stable 3.11 environment only for its wheel verification scripts.
-      # Real 3.14 coverage lives in the preceding "tests" and "watchman-runtime-validation" job matrices.
-      # This gate just needs one reliable Python after the wheels have been built.
-      - name: Set up Python 3.11
+      # Same interpreter as the tests and watchman-runtime-validation matrices.
+      # This gate checks uv sync --locked and the Watchman wheel scripts.
+      - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v3

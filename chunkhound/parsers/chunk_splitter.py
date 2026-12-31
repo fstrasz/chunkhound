@@ -357,9 +357,15 @@ class ChunkSplitter:
 
             # Find best split point within size limit
             best_split = 0
+            # rfind returns the LAST occurrence, so bound the search to the longest
+            # prefix that fits; otherwise a far-away delimiter fails the size check
+            # and the split falls through to a mid-token halving.
+            fit_end = self._fitting_prefix_length(
+                remaining, min(raw_search_window, len(remaining))
+            )
             for split_char in split_chars:
                 # Search within character limit
-                search_end = min(raw_search_window, len(remaining))
+                search_end = fit_end
                 pos = remaining.rfind(split_char, 0, search_end)
 
                 if pos > best_split:
@@ -417,6 +423,22 @@ class ChunkSplitter:
 
         return chunks
 
+    def _fitting_prefix_length(self, text: str, upper: int) -> int:
+        """Length of the longest prefix of text[:upper] within both size limits."""
+        low, high = 0, upper
+        while low < high:
+            mid = (low + high + 1) // 2
+            prefix = text[:mid]
+            if (
+                ChunkMetrics.from_content(prefix).non_whitespace_chars
+                <= self.config.max_chunk_size
+                and estimate_tokens_chunking(prefix) <= self.config.safe_token_limit
+            ):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
     def _create_split_chunk(
         self,
         original: UniversalChunk,
@@ -425,13 +447,19 @@ class ChunkSplitter:
         content_start_pos: int = 0,
         total_content_length: int = 0,
     ) -> UniversalChunk:
-        """Create a split chunk from emergency splitting with proportional lines."""
+        """Create a split chunk from emergency splitting, with the lines it covers."""
 
-        # Simple proportional line calculation based on content position
         original_line_span = original.end_line - original.start_line + 1
 
-        if total_content_length > 0 and content_start_pos >= 0:
-            # Calculate proportional position and length
+        if original.content.count("\n") < original_line_span:
+            # The text starts on the first line of the range, so count its lines
+            start_line = original.start_line + original.content.count(
+                "\n", 0, content_start_pos
+            )
+            end_line = compute_end_line(content, start_line)
+        elif total_content_length > 0 and content_start_pos >= 0:
+            # A mapping gave the chunk more text than its range has lines, so
+            # estimate from the part's position and length
             position_ratio = content_start_pos / total_content_length
             content_ratio = len(content) / total_content_length
 
@@ -453,7 +481,7 @@ class ChunkSplitter:
         return UniversalChunk(
             concept=original.concept,
             name=f"{original.name}_part{part_num}",
-            content=content,
+            content=content.rstrip("\n"),
             start_line=start_line,
             end_line=end_line,
             metadata=original.metadata.copy(),

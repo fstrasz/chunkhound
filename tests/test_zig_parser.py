@@ -4,6 +4,7 @@ import pytest
 
 from chunkhound.core.types.common import ChunkType, FileId, Language
 from chunkhound.parsers.parser_factory import ParserFactory
+from chunkhound.services.research.shared.import_context import ImportContextService
 
 
 @pytest.fixture
@@ -39,10 +40,10 @@ def test_zig_function_parsing(parser_factory):
 
     chunks = parser.parse_content(sample_code, "test.zig", FileId(1))
 
-    # Should extract chunks containing function code
-    assert len(chunks) > 0, "Should extract at least one chunk"
-    function_chunks = [c for c in chunks if "add" in c.code or "multiply" in c.code]
-    assert len(function_chunks) > 0, f"Should find chunks with function code"
+    function_chunks = [c for c in chunks if c.chunk_type == ChunkType.FUNCTION]
+    assert "add" in {c.symbol for c in function_chunks}
+    assert any("pub fn add(a: i32, b: i32) i32" in c.code for c in function_chunks)
+    assert any("fn multiply(x: i32, y: i32) i32" in c.code for c in function_chunks)
 
 
 def test_zig_struct_parsing(parser_factory):
@@ -67,10 +68,55 @@ def test_zig_struct_parsing(parser_factory):
 
     chunks = parser.parse_content(sample_code, "test.zig", FileId(1))
 
-    # Should extract chunks containing struct code
-    assert len(chunks) > 0, "Should extract at least one chunk"
-    struct_chunks = [c for c in chunks if "Point" in c.code or "Rectangle" in c.code]
-    assert len(struct_chunks) > 0, f"Should find chunks with struct code"
+    struct_symbols = {c.symbol for c in chunks if c.chunk_type == ChunkType.CLASS}
+    assert {"Point", "Rectangle"} <= struct_symbols
+    assert "init" in {c.symbol for c in chunks if c.chunk_type == ChunkType.FUNCTION}
+
+
+def test_zig_file_struct_fields(parser_factory):
+    """A Zig file is a struct, so its top-level fields are indexed as fields."""
+    parser = parser_factory.create_parser(Language.ZIG)
+
+    sample_code = """const std = @import("std");
+
+/// Frees what the counter owns.
+alloc: std.mem.Allocator,
+
+const Self = @This();
+
+@"type": u8 = 1,
+
+const Options = struct { verbose: bool };
+
+mode: enum {
+    fast,
+    slow,
+} = .fast,
+
+pub fn init(alloc: std.mem.Allocator) Self {
+    return .{ .alloc = alloc };
+}
+"""
+
+    chunks = parser.parse_content(sample_code, "Counter.zig", FileId(1))
+
+    fields = {
+        c.symbol: (c.start_line, c.end_line, c.code)
+        for c in chunks
+        if c.chunk_type == ChunkType.FIELD
+    }
+    assert fields == {
+        "alloc": (
+            3,
+            4,
+            "/// Frees what the counter owns.\nalloc: std.mem.Allocator",
+        ),
+        '@"type"': (8, 8, '@"type": u8 = 1'),
+        "mode": (12, 15, "mode: enum {\n    fast,\n    slow,\n} = .fast"),
+    }
+
+    # The field of a named struct stays in the chunk of that struct.
+    assert [c.symbol for c in chunks if "verbose: bool" in c.code] == ["Options"]
 
 
 def test_zig_enum_parsing(parser_factory):
@@ -94,10 +140,10 @@ def test_zig_enum_parsing(parser_factory):
 
     chunks = parser.parse_content(sample_code, "test.zig", FileId(1))
 
-    # Should extract chunks containing enum code
-    assert len(chunks) > 0, "Should extract at least one chunk"
-    enum_chunks = [c for c in chunks if "Color" in c.code or "Direction" in c.code]
-    assert len(enum_chunks) > 0, f"Should find chunks with enum code"
+    enum_chunks = [c for c in chunks if c.chunk_type == ChunkType.ENUM]
+    assert "Color" in {c.symbol for c in enum_chunks}
+    for member in ["Red", "Green", "Blue", "North", "South", "East", "West"]:
+        assert any(member in c.code for c in enum_chunks), f"Missing enum member {member}"
 
 
 def test_zig_import_parsing(parser_factory):
@@ -112,10 +158,11 @@ def test_zig_import_parsing(parser_factory):
 
     chunks = parser.parse_content(sample_code, "test.zig", FileId(1))
 
-    # Should extract chunks containing import code
-    assert len(chunks) > 0, "Should extract at least one chunk"
-    import_chunks = [c for c in chunks if "@import" in c.code]
-    assert len(import_chunks) > 0, f"Should find chunks with import statements"
+    assert [c.symbol for c in chunks if c.chunk_type == ChunkType.IMPORT] == [
+        "std_builtin_my_module"
+    ]
+    for statement in ['@import("std")', '@import("builtin")', '@import("my_module.zig")']:
+        assert any(statement in c.code for c in chunks), f"Missing {statement}"
 
 
 def test_zig_comment_parsing(parser_factory):
@@ -134,9 +181,14 @@ def test_zig_comment_parsing(parser_factory):
 
     chunks = parser.parse_content(sample_code, "test.zig", FileId(1))
 
-    # Should find comments
-    comment_chunks = [c for c in chunks if "comment" in c.symbol.lower()]
-    assert len(comment_chunks) >= 1, f"Expected at least 1 comment, found {len(comment_chunks)}"
+    comment_text = "\n".join(c.code for c in chunks if c.chunk_type == ChunkType.COMMENT)
+    for expected in [
+        "This is a line comment",
+        "This is a doc comment",
+        "This is a module doc comment",
+        "Function implementation",
+    ]:
+        assert expected in comment_text, f"Missing comment: {expected}"
 
 
 def test_zig_variable_parsing(parser_factory):
@@ -151,10 +203,9 @@ def test_zig_variable_parsing(parser_factory):
 
     chunks = parser.parse_content(sample_code, "test.zig", FileId(1))
 
-    # Should extract chunks containing variable code
-    assert len(chunks) > 0, "Should extract at least one chunk"
-    var_chunks = [c for c in chunks if any(name in c.code for name in ["PI", "counter", "VERSION"])]
-    assert len(var_chunks) > 0, f"Should find chunks with variable declarations"
+    assert "PI" in {c.symbol for c in chunks if c.chunk_type == ChunkType.VARIABLE}
+    for declaration in ["const PI = 3.14159;", "var counter: i32 = 0;", 'pub const VERSION = "1.0.0";']:
+        assert any(declaration in c.code for c in chunks), f"Missing {declaration}"
 
 
 def test_zig_complex_code(parser_factory):
@@ -410,29 +461,89 @@ def test_zig_comment_metadata(parser_factory):
         assert module_doc.metadata.get("is_doc_comment") is True
 
 
-def test_zig_import_metadata(parser_factory):
-    """Test that import metadata is correctly extracted."""
+@pytest.mark.parametrize(
+    ("statement", "path"),
+    [
+        ('const std = @import("std");', "std"),
+        ('pub const App = @import("App.zig");', "App.zig"),
+        ('const List = @import("list.zig").List;', "list.zig"),
+        ('const Node: type = @import("list.zig").List.Node;', "list.zig"),
+    ],
+)
+def test_zig_import_metadata(parser_factory, statement, path):
+    """An import, or a member of one, is an import chunk with its path."""
     parser = parser_factory.create_parser(Language.ZIG)
 
-    code = """
-    const std = @import("std");
-    const builtin = @import("builtin");
-    const my_module = @import("my_module.zig");
-    """
+    chunks = parser.parse_content(statement, "test.zig", FileId(1))
+
+    assert [(c.chunk_type, c.code) for c in chunks] == [(ChunkType.IMPORT, statement)]
+    assert chunks[0].metadata["import_path"] == path
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "const Self = @This();",
+        "const size = @sizeOf(usize);",
+        "const Allocator = std.mem.Allocator;",
+        'const data = @embedFile("data.bin");',
+        'const value = @import("a.zig").init(1);',
+    ],
+)
+def test_zig_other_declarations_are_not_imports(parser_factory, statement):
+    """Other builtins, members and calls stay variables."""
+    parser = parser_factory.create_parser(Language.ZIG)
+
+    chunks = parser.parse_content(statement, "test.zig", FileId(1))
+
+    assert [(c.chunk_type, c.code) for c in chunks] == [
+        (ChunkType.VARIABLE, statement)
+    ]
+
+
+def test_zig_imports_do_not_hide_the_next_declaration(parser_factory):
+    """A constant after the imports keeps its own name."""
+    parser = parser_factory.create_parser(Language.ZIG)
+    code = """const std = @import("std");
+const App = @import("App.zig");
+const max_size = 64;
+"""
 
     chunks = parser.parse_content(code, "test.zig", FileId(1))
 
-    # Find std import
-    std_import = next((c for c in chunks if '@import("std")' in c.code), None)
-    assert std_import is not None, "Should find std import"
-    if std_import.metadata.get("import_path"):
-        assert std_import.metadata.get("import_path") == "std"
+    assert [(c.chunk_type, c.symbol) for c in chunks] == [
+        (ChunkType.IMPORT, "std_App"),
+        (ChunkType.VARIABLE, "max_size"),
+    ]
 
-    # Find builtin import
-    builtin_import = next((c for c in chunks if '@import("builtin")' in c.code), None)
-    assert builtin_import is not None, "Should find builtin import"
-    if builtin_import.metadata.get("builtin"):
-        assert builtin_import.metadata.get("builtin") == "builtin"
+
+def test_zig_research_follows_imports_of_a_member(parser_factory, tmp_path):
+    """Import statements at file level and in a function lead to their files."""
+    for name in ("list.zig", "inner.zig"):
+        (tmp_path / name).write_text("")
+    source_file = tmp_path / "main.zig"
+    code = """const List = @import("list.zig").List;
+const size = @sizeOf(usize);
+fn run() void {
+    const inner = @import("inner.zig");
+    _ = inner;
+}
+"""
+
+    imports = ImportContextService(parser_factory).get_file_imports(
+        str(source_file), code
+    )
+
+    assert imports == [
+        'const List = @import("list.zig").List;',
+        'const inner = @import("inner.zig");',
+    ]
+    mapping = parser_factory.create_parser(Language.ZIG).base_mapping
+    assert [
+        path
+        for statement in imports
+        for path in mapping.resolve_import_paths(statement, tmp_path, source_file)
+    ] == [(tmp_path / "list.zig").resolve(), (tmp_path / "inner.zig").resolve()]
 
 
 def test_zig_chunk_types(parser_factory):
@@ -778,11 +889,9 @@ def test_zig_import_symbol_names(parser_factory):
     """
 
     chunks = parser.parse_content(code, "test.zig", FileId(1))
-    symbols = {c.symbol for c in chunks}
+    import_symbols = {c.symbol for c in chunks if "@import" in c.code}
 
-    # Import symbols might be named differently, so check they exist
-    import_chunks = [c for c in chunks if "@import" in c.code]
-    assert len(import_chunks) >= 3, f"Expected at least 3 import chunks, got {len(import_chunks)}"
+    assert import_symbols == {"std", "builtin", "my_module"}
 
 
 def test_zig_realistic_module(parser_factory):

@@ -107,6 +107,10 @@ class TestCLICommands:
     )
     def test_cli_help_commands(self, command):
         """Test that CLI help commands work without crashing."""
+        # Every caller syncs the environment before pytest, so --no-sync skips a
+        # redundant per-call lock/sync check that parallel xdist workers race on.
+        # The first cold call also compiles bytecode lazily; 5s was too tight on
+        # macOS runners (see tests/cli/test_index_rejects_mcp_flags.py).
         result = subprocess.run(
             [sys.executable, "-m", "chunkhound.api.cli.main"] + command[1:],
             capture_output=True,

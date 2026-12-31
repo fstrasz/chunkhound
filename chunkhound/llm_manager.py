@@ -16,6 +16,7 @@ from chunkhound.core.exceptions.core import ConfigurationError
 from chunkhound.core.utils.openai_utils import is_official_openai_endpoint
 from chunkhound.interfaces.llm_provider import LLMProvider, OutputLimitCapability
 from chunkhound.providers.llm.anthropic_llm_provider import AnthropicLLMProvider
+from chunkhound.providers.llm.antigravity_cli_provider import AntigravityCLIProvider
 from chunkhound.providers.llm.claude_code_cli_provider import ClaudeCodeCLIProvider
 from chunkhound.providers.llm.codex_cli_provider import CodexCLIProvider
 from chunkhound.providers.llm.gemini_llm_provider import GeminiLLMProvider
@@ -40,6 +41,7 @@ class LLMManager:
         "codex-cli": CodexCLIProvider,
         "gemini": GeminiLLMProvider,
         "opencode-cli": OpenCodeCLIProvider,
+        "antigravity-cli": AntigravityCLIProvider,
     }
 
     def __init__(
@@ -229,6 +231,11 @@ class LLMManager:
             )
 
         base_url = config.get("base_url")
+        if base_url is None and spec.requires_base_url:
+            raise ValueError(
+                f"llm.base_url is required for '{name}': the provider has no "
+                "baked-in endpoint. Set `llm.base_url` in your configuration."
+            )
         if (
             base_url is not None
             and spec.structured_reasoning_disable_extra_body is not None
@@ -247,7 +254,7 @@ class LLMManager:
             "ssl_verify": config.get("ssl_verify", True),
             "timeout": config.get("timeout", DEFAULT_LLM_TIMEOUT),
             "max_retries": config.get("max_retries", 3),
-            "max_tokens_param_name": spec.max_tokens_param_name,
+            "max_tokens_param_name": spec.max_tokens_param_for(model_name),
             "synthesis_concurrency": spec.synthesis_concurrency,
             "output_limit_omission": (
                 spec.output_limit_omission

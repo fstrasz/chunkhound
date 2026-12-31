@@ -136,9 +136,9 @@ def _derive_page_title(
 # boundaries. Redirects get the same checks as in websearch, because the
 # fetch itself runs with ``fetch_url_to_content``'s default
 # ``validate_ssrf=True``: urllib validates every hop before requesting it,
-# and the Chrome branch validates the final URL before its content is
-# returned. Out of scope, as before: full DNS-rebind defence (urllib and
-# Chrome re-resolve independently).
+# and so does the Chrome branch, for subresources too. Out of scope, as
+# before: full DNS-rebind defence (urllib and Chrome re-resolve
+# independently).
 
 def _classify_and_raise_if_terminal(e: BaseException) -> None:
     """Re-raise ``e`` if non-retryable; return silently if retryable.
@@ -174,10 +174,7 @@ def _classify_and_raise_if_terminal(e: BaseException) -> None:
         raise e  # Unknown ValueError shape — safer to surface than to loop.
 
     # 5. Transient network / timeout errors — retryable.
-    # asyncio.TimeoutError is a distinct class on Python 3.10 (not an alias
-    # for the builtin TimeoutError until 3.11) — keep both until
-    # requires-python >= 3.11.
-    if isinstance(e, (URLError, TimeoutError, asyncio.TimeoutError, socket.timeout)):
+    if isinstance(e, (URLError, TimeoutError, socket.timeout)):
         return
 
     # 6. Anything else — fail closed.
@@ -191,7 +188,7 @@ def _is_browser_fatal(e: BaseException) -> bool:
     retry loop — the caller should rebind ``browser`` to ``None`` so
     subsequent attempts take the urllib branch in ``fetch_url_to_content``.
 
-    Deliberately narrow: ``asyncio.TimeoutError`` is NOT included. A timeout
+    Deliberately narrow: ``TimeoutError`` is NOT included. A timeout
     on a live browser during a slow page load is legitimate and should
     retry against the browser. Only positive signals of transport death
     (websocket close) trigger the downgrade.

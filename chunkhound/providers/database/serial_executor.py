@@ -35,7 +35,7 @@ class DatabaseRustPipelineInProgressError(DatabaseTemporarilyUnavailableError):
 _DEFAULT_OPERATION_TIMEOUT_SECONDS = 30.0
 # connect opens the file, loads extensions and creates or migrates the schema.
 _CONNECT_OPERATION_TIMEOUT_SECONDS = 120.0
-_COMPACTION_OPERATION_TIMEOUT_SECONDS = 660.0
+COMPACTION_OPERATION_TIMEOUT_SECONDS = 660.0
 
 
 # Probability sampling interval for auto-compaction checks.
@@ -129,9 +129,10 @@ def _should_sample_auto_compaction(operation_name: str) -> bool:
 class SerialDatabaseExecutor:
     """Thread-safe executor for single-threaded database operations.
 
-    This executor serializes all database work through one thread, which is
-    required for databases like DuckDB and LanceDB that do not support
-    concurrent access from multiple threads.
+    This executor serializes all database work through one thread. ChunkHound
+    drives DuckDB's Python bindings from a single connection/thread rather
+    than relying on DuckDB's own concurrency control, keeping locking and
+    checkpointing predictable.
     """
 
     def __init__(self, execute_timeout_seconds: float | None = None) -> None:
@@ -156,14 +157,14 @@ class SerialDatabaseExecutor:
         # Same idea, for the window where the Rust pipeline owns write
         # access to the DB file (Python's connection is closed).
         self._rust_pipeline_in_progress = threading.Event()
-        # Heartbeat of the Rust run holding the file (TFS 65793, 65797): when
-        # the hold started, and the (monotonic time, phase) of the last
-        # progress callback from each stage. The main stage is the main, parse
-        # and embed threads; the store stage is the store thread alone.
-        # Written directly, never through execute/submit, which fast-fail
-        # while the Rust flag is set. The Rust threads write them off the
-        # event loop (note_rust_pipeline_progress); the event loop reads them
-        # when it derives the live status (rust_pipeline_progress,
+        # Heartbeat of the Rust run holding the file: when the hold started,
+        # and the (monotonic time, phase) of the last progress callback from
+        # each stage. The main stage is the main, parse and embed threads; the
+        # store stage is the store thread alone. Written directly, never
+        # through execute/submit, which fast-fail while the Rust flag is set.
+        # The Rust threads write them off the event loop
+        # (note_rust_pipeline_progress); the event loop reads them when it
+        # derives the live status (rust_pipeline_progress,
         # rust_pipeline_store_phase). No lock: each stage's report is one
         # attribute store under the GIL, so its time and phase never tear,
         # and a read can at worst combine one stage's newer report with the
@@ -188,7 +189,7 @@ class SerialDatabaseExecutor:
         if self._execute_timeout_seconds is not None:
             return self._execute_timeout_seconds
         if operation_name.startswith("compact"):
-            return _COMPACTION_OPERATION_TIMEOUT_SECONDS
+            return COMPACTION_OPERATION_TIMEOUT_SECONDS
         if operation_name == "connect":
             return _CONNECT_OPERATION_TIMEOUT_SECONDS
         return _DEFAULT_OPERATION_TIMEOUT_SECONDS
@@ -224,7 +225,7 @@ class SerialDatabaseExecutor:
     def note_rust_pipeline_progress(self, phase: str) -> None:
         """Record that the Rust run holding the file reported progress in phase."""
         # Rust's store thread reports only the write-* phases, and no other
-        # thread does.
+        # thread does. See test_rust_progress_phases.
         if phase.startswith("write-"):
             self._rust_store_progress = (time.monotonic(), phase)
         else:
@@ -238,8 +239,7 @@ class SerialDatabaseExecutor:
         None. None when no Rust run holds the file.
         """
         # Load before checking the flag: the hold's end clears the flag first,
-        # so a flag still set after these loads means they are this hold's
-        # (TFS 65797 review).
+        # so a flag still set after these loads means they are this hold's.
         started_at = self._rust_hold_started_at
         main = self._rust_main_progress
         store = self._rust_store_progress
@@ -255,7 +255,7 @@ class SerialDatabaseExecutor:
         """Return the phase the store stage last reported during a Rust hold.
 
         None when no Rust run holds the file or its store thread has not
-        reported yet (TFS 65797).
+        reported yet.
         """
         store = self._rust_store_progress
         if store is None or not self.is_rust_pipeline_in_progress():

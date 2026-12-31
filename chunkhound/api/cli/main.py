@@ -15,6 +15,7 @@ from loguru import logger
 from chunkhound.core import analytics as ch_analytics
 from chunkhound.utils.windows_constants import IS_WINDOWS
 
+from .parsers import create_parser
 from .utils.config_factory import create_validated_config
 from .utils.rich_output import install_default_log_sink
 
@@ -35,7 +36,8 @@ _ANALYTICS_ACTION_ARGS: dict[str, tuple[str, ...]] = {
 
 # Bounded, single-shot commands analytics wraps -- excludes "mcp" (handled by
 # the MCP tool-call hook instead), "_daemon" (long-running, per the design's
-# non-goal for long-running commands).
+# non-goal for long-running commands), and "auth" (deliberately: login output is
+# sensitive, and its exit code and messages must never be sampled).
 _ANALYTICS_WRAPPED_COMMANDS = frozenset(
     {
         "index",
@@ -44,7 +46,6 @@ _ANALYTICS_WRAPPED_COMMANDS = frozenset(
         "websearch",
         "fetchurl",
         "map",
-        "autodoc",
         "calibrate",
     }
 )
@@ -158,45 +159,6 @@ def setup_logging(verbose: bool = False) -> None:
     # Without this bridge those messages are silently discarded because
     # ChunkHound uses loguru, not the stdlib logging module.
     _install_logging_to_loguru_bridge(verbose=verbose)
-
-
-def create_parser() -> argparse.ArgumentParser:
-    """Create and configure the complete argument parser.
-
-    Returns:
-        Configured ArgumentParser instance
-    """
-    # Import parsers dynamically to avoid early loading
-    from .parsers import create_main_parser, setup_subparsers
-    from .parsers.autodoc_parser import add_autodoc_subparser
-    from .parsers.calibrate_parser import add_calibrate_subparser
-    from .parsers.code_mapper_parser import add_map_subparser
-    from .parsers.daemon_parser import add_daemon_subparser
-    from .parsers.fetchurl_parser import add_fetchurl_subparser
-    from .parsers.mcp_parser import add_mcp_subparser
-    from .parsers.research_parser import add_research_subparser
-    from .parsers.run_parser import add_run_subparser
-    from .parsers.search_parser import add_search_subparser
-    from .parsers.websearch_parser import add_websearch_subparser
-
-    parser = create_main_parser()
-    subparsers = setup_subparsers(parser)
-
-    # Add command subparsers
-    add_run_subparser(subparsers)
-    add_mcp_subparser(subparsers)
-    add_search_subparser(subparsers)
-    add_websearch_subparser(subparsers)
-    add_fetchurl_subparser(subparsers)
-    add_research_subparser(subparsers)
-    add_autodoc_subparser(subparsers)
-    add_map_subparser(subparsers)
-    # Diagnose command retired; functionality lives under: index --check-ignores
-    add_calibrate_subparser(subparsers)
-    # Internal commands (hidden from help)
-    add_daemon_subparser(subparsers)
-
-    return parser
 
 
 async def async_main() -> None:
@@ -352,15 +314,16 @@ async def async_main() -> None:
             from .commands.code_mapper import code_mapper_command
 
             await code_mapper_command(args, config)
-        elif args.command == "autodoc":
-            from .commands.autodoc import autodoc_command
-
-            await autodoc_command(args, config)
         elif args.command == "calibrate":
             # Dynamic import to avoid early chunkhound module loading
             from .commands.calibrate import calibrate_command
 
             await calibrate_command(args, config)
+        elif args.command == "auth":
+            # Dynamic import to avoid early chunkhound module loading
+            from .commands.auth import auth_command
+
+            await auth_command(args, config)
         elif args.command == "_daemon":
             # Internal: run the multi-client daemon process
             from .commands.daemon import daemon_command
@@ -422,6 +385,14 @@ def main() -> None:
             sys.stdout.reconfigure(errors="backslashreplace")
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(errors="backslashreplace")
+    if "CHUNKHOUND_MP_START_METHOD" in os.environ:
+        # stderr only: MCP stdio owns stdout.
+        sys.stderr.write(
+            "Warning: CHUNKHOUND_MP_START_METHOD is no longer supported "
+            "and is ignored; ChunkHound parser workers always use spawn. "
+            "Remove this setting.\n"
+        )
+        sys.stderr.flush()
     try:
         asyncio.run(async_main())
     except KeyboardInterrupt:

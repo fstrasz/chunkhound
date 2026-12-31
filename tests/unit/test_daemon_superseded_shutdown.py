@@ -130,6 +130,6 @@ async def test_superseded_daemon_shutdown_keeps_the_live_lock(
     discovery, other_pid, _ = await _supersede_and_wait_for_exit(tmp_path, monkeypatch)
 
     lock = discovery.read_lock()
-    entry = discovery.read_registry_entry()
+    entry = discovery.read_publication_file(discovery.get_registry_entry_path())
     assert lock is not None and lock["pid"] == other_pid, lock
     assert entry is not None and entry["pid"] == other_pid, entry

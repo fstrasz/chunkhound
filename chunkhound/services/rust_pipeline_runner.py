@@ -1,18 +1,17 @@
 """Runs the Rust indexing pipeline for one process_directory() call and bridges
 its progress_callback(phase, current, total, chunks=0) protocol to Rich bars.
 
-Extracted from IndexingCoordinator.process_directory()'s `if _use_rust:`
+Extracted from IndexingCoordinator.process_directory()'s former Rust
 branch and the module-scope progress-bridge class it built inline — both are
 fully self-contained given plain values (Progress/TaskID/Path/bool/dict), so
 neither needs the coordinator instance itself. Kept in chunkhound/services/
 (not chunkhound/) because run_rust_indexing_phase() produces
-process_directory()-shaped output, matching chunkhound/services/
-batch_processor.py's precedent for a DB-free, plain function/class service
-module.
+process_directory()-shaped output, matching chunkhound/services/'s
+precedent for a DB-free, plain function/class service module.
 
 Used by:
-- IndexingCoordinator.process_directory() — calls run_rust_indexing_phase()
-  when the Rust pipeline decision (_use_rust) is True.
+- IndexingCoordinator.process_directory() — the only bulk-index path, so it
+  always calls run_rust_indexing_phase().
 """
 
 import os
@@ -27,6 +26,7 @@ from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.pipeline_bridge import run_rust_pipeline
 from chunkhound.services.progress_utils import _update_speed_field, format_bytes
+from chunkhound.services.rust_handover import rust_database_handover
 
 
 class RustProgressBridge:
@@ -35,9 +35,8 @@ class RustProgressBridge:
     values `run_rust_indexing_phase` needs to read back after the run
     completes.
 
-    Constructed once per `run_rust_pipeline()` call, only when both
-    `_use_rust` and `progress` are truthy -- callers pass `None`
-    instead of an instance otherwise.
+    Constructed once per `run_rust_pipeline()` call, only when `progress`
+    is set -- callers pass `None` instead of an instance otherwise.
     """
 
     def __init__(
@@ -291,6 +290,8 @@ class RustPhaseResult:
     total_files: int
     total_chunks: int
     embeddings_generated: int
+    files_removed: int
+    cleanup_secs: float
     errors: list[dict[str, Any]]
     files_skipped_unchanged: int
     skipped_paths: list[tuple[str, str]]
@@ -308,7 +309,8 @@ async def run_rust_indexing_phase(
     embedding_provider: APIEmbeddingProvider | None,
     progress: Progress | None,
     files_to_process: list[tuple[Path, str | None]],
-    directory: Path,
+    project_root: Path,
+    cleanup_scope: str | None,
     force_reindex: bool,
     do_cleanup: bool,
     diff_task: TaskID | None,
@@ -321,11 +323,20 @@ async def run_rust_indexing_phase(
     chunkhound.pipeline_bridge.run_rust_pipeline(), and returns the
     aggregated stats plus the progress-bridge readback fields.
 
+    *project_root* is the provider's DB key namespace (``get_base_directory()``),
+    resolved once by the caller — it is NOT re-derived here, so a subdirectory
+    run can never fall back to the run directory and reintroduce relative-key
+    bugs. *cleanup_scope* must likewise be the caller's computed scope; a
+    ``None`` here means the whole index was deliberately chosen, never
+    "could not compute".
+
     Exceptions from run_rust_pipeline() (RustPipelineError,
     DiskUsageLimitExceededError, etc.) propagate uncaught — the caller's own
     exception handling is unchanged by this extraction.
     """
-    db_path = Path(str(db.db_path)).parent
+    # The Rust pipeline indexes exactly this file; it no longer appends
+    # "chunks.db" to a directory (see src/pipeline/pipeline.rs).
+    db_path = Path(str(db.db_path))
     embeddings_disabled_by_config = (
         config.embeddings_disabled
         if config and hasattr(config, "embeddings_disabled")
@@ -385,15 +396,15 @@ async def run_rust_indexing_phase(
         )
 
     def progress_cb(phase: str, current: int, total: int, chunks: int = 0) -> None:
-        """Note the run's progress on the database, then drive the progress bars.
+        """Drive the progress bars before recording the database heartbeat.
 
         Always passed, so a run holding the database has a heartbeat even with
-        no progress display (TFS 65793). Takes write-data's four arguments:
+        no progress display. Takes write-data's four arguments:
         Rust discards callback errors, so a wrong arity would go unseen.
         """
-        db.note_rust_pipeline_progress(phase)
         if progress_bridge is not None:
             progress_bridge(phase, current, total, chunks)
+        db.note_rust_pipeline_progress(phase)
 
     # Close Python-side DuckDB BEFORE the Rust pipeline starts.
     #
@@ -436,57 +447,22 @@ async def run_rust_indexing_phase(
     # still ran below, producing a second native writer on the same file
     # with no guard at all. release_for_rust_pipeline() is idempotent (it
     # tolerates already-closed connections), so it's always safe to call.
-    released_for_rust = False
-    release_error: Exception | None = None
-    if db is not None:
-        released_for_rust = True
-        # Publish "Rust owns the file" *before* release starts, not after it
-        # returns: release_for_rust_pipeline() runs a CHECKPOINT that can take
-        # seconds, and the fast-fail guard on new submissions only helps if
-        # it's live for that whole window. Setting the flag only after release
-        # completes left a gap where a concurrent op could pass the stale
-        # guard, queue behind the disconnect, and open a fresh connection just
-        # as Rust starts — a single-writer lock error.
-        db.set_rust_pipeline_in_progress(True)
-        try:
-            db.release_for_rust_pipeline()
-        except Exception as e:
-            release_error = e
-            # Release failed, so Rust never takes ownership (see the `raise
-            # release_error` below) — don't leave other callers fast-failing
-            # against a database Python still owns.
-            db.set_rust_pipeline_in_progress(False)
-
-    try:
-        if release_error is not None:
-            # Don't hand write ownership to Rust on an ambiguously-closed
-            # connection — release_for_rust_pipeline()'s docstring requires
-            # this. Still falls through to the reconnect attempt below.
-            raise release_error
+    # The release/reconnect sequence now lives in `rust_database_handover` so
+    # bulk indexing and the realtime Rust consumer share one definition. The
+    # docstring there covers the flag-before-release ordering, the deliberately
+    # ungated `db.is_connected` check, and the mandatory reconnect on failure.
+    with rust_database_handover(db):
         rust_stats = await run_rust_pipeline(
             files_to_process,
             db_path=db_path,
-            project_root=directory,
+            project_root=project_root,
+            cleanup_scope=cleanup_scope,
             force_reindex=force_reindex,
             skip_embeddings=skip_embeddings,
             do_cleanup=do_cleanup,
             config=config,
             progress_callback=progress_cb,
         )
-    finally:
-        # Reopen the Python-side DuckDB connection whether or not
-        # the Rust pipeline succeeded — release_for_rust_pipeline()
-        # kept the executor alive; connect() creates a fresh
-        # thread-local connection inside that executor. Without
-        # this in a finally, a raised exception (embed/DB-write
-        # failure, Rust panic surfaced as PyErr, release_for_rust_pipeline()
-        # itself failing, etc.) leaves db permanently disconnected for the
-        # rest of the process's life.
-        if released_for_rust and db is not None:
-            # Clear before connect(): connect()'s own defense-in-depth
-            # check would otherwise reject this trusted reconnect.
-            db.set_rust_pipeline_in_progress(False)
-            db.connect()
 
     diff_elapsed = 0.0
     compact_ran = False
@@ -504,6 +480,8 @@ async def run_rust_indexing_phase(
         total_files=int(rust_stats.get("total_files", 0)),
         total_chunks=int(rust_stats.get("total_chunks", 0)),
         embeddings_generated=int(rust_stats.get("embeddings_generated", 0)),
+        files_removed=int(rust_stats.get("files_removed", 0)),
+        cleanup_secs=float(rust_stats.get("cleanup_secs", 0.0)),
         errors=list(rust_stats.get("errors", [])),
         files_skipped_unchanged=int(rust_stats.get("files_skipped_unchanged", 0)),
         skipped_paths=[

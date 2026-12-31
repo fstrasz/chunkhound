@@ -4,7 +4,7 @@
  *    page group by product, and the flat guide list derives from them;
  *  - every documentation guide (DOCS_PAGES): featured top-nav shortcuts,
  *    page meta copy, and llms.txt derive from the derived flat list;
- *  - the marketing top nav (NAV_TABS).
+ *  - the top nav (NAV_TABS), derived from the featured guides.
  *
  * Nav philosophy: the top nav is a global nav. It links to the few real
  * destinations that matter — never to same-page scroll anchors, which merely
@@ -82,6 +82,15 @@ export const DOCS_SECTIONS: DocsSection[] = [
           'Configure embedding providers, database backends, and indexing behavior.',
       },
       {
+        title: 'Authentication',
+        href: '/docs/authentication/',
+        icon: 'ph-key',
+        description:
+          'Sign in to an OAuth 2 provider so ChunkHound refreshes its LLM tokens silently.',
+        seoDescription:
+          'Configure OAuth 2 for ChunkHound: sign in once with `chunkhound auth login`, refresh the LLM token silently in the background, and write your own device-flow provider.',
+      },
+      {
         title: 'CLI Reference',
         href: '/docs/cli-reference/',
         icon: 'ph-terminal-window',
@@ -100,6 +109,16 @@ export const DOCS_SECTIONS: DocsSection[] = [
         icon: 'ph-git-pull-request',
         description:
           'How to contribute to ChunkHound — a 100% AI-generated codebase with AI-agent code review.',
+      },
+      {
+        title: 'FAQ',
+        href: '/docs/faq/',
+        icon: 'ph-question',
+        description:
+          'Where ChunkHound runs, how it compares with other code-search and research tools, the languages it indexes, and who builds it — every claim cited.',
+        seoDescription:
+          'Where ChunkHound runs, how it compares with other code-search and research tools, the languages it indexes, and who builds it — every claim cited.',
+        inTopNav: true,
       },
     ],
   },
@@ -152,7 +171,7 @@ export const DOCS_HOME = {
   title: 'Documentation',
   href: '/docs/',
   description:
-    'Install, configure, operate, and understand ChunkHound — plus pi-schematic, the layer that makes agent work repeatable.',
+    'Install, configure, operate, and understand ChunkHound — a local grounding layer for coding agents — plus pi-schematic, the layer that makes agent work repeatable.',
 };
 
 export type NavTab = {
@@ -161,12 +180,12 @@ export type NavTab = {
 };
 
 /**
- * Top nav = the featured guides, highest-value first.
- * A tab is active on an exact pathname match to its href (see Nav.astro).
+ * Top nav = the featured guides (highest-value first). A tab is active on an
+ * exact pathname match to its href (see Nav.astro).
  */
-export const NAV_TABS: NavTab[] = [
-  ...DOCS_PAGES.filter((page) => page.inTopNav).map((page) => ({
+export const NAV_TABS: NavTab[] = DOCS_PAGES.filter((page) => page.inTopNav).map(
+  (page) => ({
     label: page.title,
     href: page.href,
-  })),
-];
+  }),
+);

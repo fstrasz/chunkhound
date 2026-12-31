@@ -24,7 +24,7 @@ from tests.integration.code_mapper_scope_helpers import write_scope_repo_layout
 
 def _retryable_llm_error(message: str = "boom") -> RuntimeError:
     exc = RuntimeError(f"LLM completion failed: {message}")
-    exc.__cause__ = asyncio.TimeoutError("timeout")
+    exc.__cause__ = TimeoutError("timeout")
     exc.__suppress_context__ = True
     return exc
 
@@ -200,7 +200,7 @@ async def test_code_mapper_coverage_uses_deep_research_sources(
     finally:
         LLMManager._create_provider = original_create_provider  # type: ignore[assignment]
 
-    db = DuckDBProvider(":memory:", base_directory=repo_root)
+    db = DuckDBProvider(tmp_path / "code_mapper_test.duckdb", base_directory=repo_root)
     db.connect()
     try:
         parser = create_parser_for_language(Language.PYTHON)
