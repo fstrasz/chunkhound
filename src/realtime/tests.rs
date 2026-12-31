@@ -587,6 +587,21 @@ fn a_failed_run_records_the_paths_as_failed() {
 }
 
 #[test]
+fn write_after_a_failed_run_is_not_a_duplicate() {
+    let mut core = core_with(1);
+    core.on_event(EventKind::Modified, path("a.py"), 0.0);
+    let first = core.poll(0.5).expect("first batch");
+    core.on_run_finished(first.id, RunOutcome::Failed, 0.6);
+
+    // The same event type, inside the dedup window of the failed save.
+    core.on_event(EventKind::Modified, path("a.py"), 0.7);
+    let second = core
+        .poll(1.3)
+        .expect("batch for the save after the failure");
+    assert_eq!(second.files_to_change, vec![path("a.py")]);
+}
+
+#[test]
 fn failed_count_stays_cumulative_after_a_later_success() {
     let mut core = core_with(1);
     core.on_event(EventKind::Modified, path("a.py"), 0.0);

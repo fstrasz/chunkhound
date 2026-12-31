@@ -375,12 +375,12 @@ impl RealtimeConsumerCore {
         if let Some(started) = self.last_batch_started_at {
             self.last_batch_duration_seconds = Some((now - started).max(0.0));
         }
+        self.forget_recent_events(&in_flight);
         // The batch is no longer in flight. Apply its outcome: a clean run
         // settles it, a failure or an exhausted retry budget records the batch
         // paths as failed, and a busy database requeues it behind a backoff.
         match outcome {
             RunOutcome::Done => {
-                self.forget_recent_events(&in_flight);
                 self.last_batch_outcome = Some(RunOutcome::Done);
                 RunFinished::settled()
             }
@@ -654,7 +654,7 @@ impl RealtimeConsumerCore {
         }
     }
 
-    /// Drop the dedup records of a finished batch's files.
+    /// Drop the dedup records of a finished batch's files, whatever its outcome.
     ///
     /// A repeated event is redundant only while the path's work is still
     /// queued. The worker does not poll during a run, so an event that arrived
