@@ -67,6 +67,8 @@ class WalkResult(NamedTuple):
 class RealtimePathFilter:
     """Apply ChunkHound's realtime path filtering independently of the backend."""
 
+    _DIR_DECISIONS_MAX = 8192
+
     def __init__(
         self,
         *,
@@ -84,6 +86,9 @@ class RealtimePathFilter:
         self._include_degraded = False
         self._include_degraded_warned = False
         self._pattern_cache: dict[str, Any] = {}
+        # Whether fixed workspace rules exclude a whole directory. Keyed by str:
+        # Windows Path equality folds case but patterns match exact spelling.
+        self._dir_decisions: dict[str, bool] = {}
         self._settings = settings or RealtimePathFilterSettings.from_config(config)
         self._root = self._resolve_root(config=config, root_path=root_path)
         # The ignore engine sees the root resolved; see _engine_path.
@@ -149,7 +154,20 @@ class RealtimePathFilter:
             return None
         engine = self._engine
         try:
-            return engine.matches(self._engine_path(path), is_dir=is_dir) is not None
+            spelled = self._engine_path(path)
+            directory = spelled if is_dir else spelled.parent
+            key = str(directory)
+            if self._dir_decisions.get(key):
+                return True
+            if engine.matches(spelled, is_dir=is_dir) is None:
+                return False
+            # Other rules can change before the next event, so only a workspace
+            # exclusion of the whole directory is reused.
+            if key not in self._dir_decisions:
+                if len(self._dir_decisions) >= self._DIR_DECISIONS_MAX:
+                    self._dir_decisions.clear()
+                self._dir_decisions[key] = engine.excludes_workspace_subtree(directory)
+            return True
         except Exception as error:
             self._ignore_engine_degraded = True
             self._engine = None

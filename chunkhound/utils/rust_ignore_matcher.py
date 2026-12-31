@@ -15,8 +15,13 @@ from pathlib import Path
 from chunkhound.utils.ignore_engine import MatchInfo
 from chunkhound_native import IgnoreMatcher as _NativeIgnoreMatcher
 
-# Native methods realtime needs that older chunkhound-native releases lack (#794).
-_REALTIME_NATIVE_METHODS = ("realtime_target", "walk_files")
+# Native methods realtime needs that older chunkhound-native releases lack
+# (#794, #490).
+_REALTIME_NATIVE_METHODS = (
+    "realtime_target",
+    "walk_files",
+    "excludes_workspace_subtree",
+)
 
 
 class RealtimeNativeError(RuntimeError):
@@ -92,6 +97,10 @@ class RustIgnoreMatcher:
         if self._native.matches(str(path), is_dir):
             return MatchInfo(matched=True)
         return None
+
+    def excludes_workspace_subtree(self, directory: Path) -> bool:
+        """Whether fixed workspace rules exclude this directory and all children."""
+        return bool(self._native.excludes_workspace_subtree(str(directory)))
 
     def should_index(self, path: Path) -> bool:
         return bool(self._native.should_index(str(path)))
