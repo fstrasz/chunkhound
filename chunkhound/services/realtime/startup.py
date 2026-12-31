@@ -310,6 +310,14 @@ class RealtimeStartupMixin:
 
         def _record_dropped_watchdog_event(self) -> None: ...
 
+        def _record_source_event(
+            self, event_type: str, file_path: Path | str
+        ) -> None: ...
+
+        def _record_filtered_event(
+            self, event_type: str, file_path: Path | str
+        ) -> None: ...
+
     def _start_startup_phase(self, phase_name: str) -> None:
         self._startup_tracker.start_phase(phase_name)
         self._emit_status_update()
@@ -875,6 +883,39 @@ class RealtimeStartupMixin:
                 else self._record_inotify_overflow
             )
 
+        # An install under an excluded directory sends hundreds of thousands of
+        # rejected events, and each loop wakeup is paid by both threads, so
+        # rejected events in a row share one.
+        batch_lock = threading.Lock()
+        pending: list[tuple[str, Path]] | None = None
+
+        def drain(batch: list[tuple[str, Path]]) -> None:
+            nonlocal pending
+            with batch_lock:
+                if pending is batch:
+                    pending = None
+            for event_type, file_path in batch:
+                self._record_source_event(event_type, file_path)
+                self._record_filtered_event(event_type, file_path)
+
+        def forward_excluded(event_type: str, file_path: Path) -> None:
+            nonlocal pending
+            with batch_lock:
+                if pending is None:
+                    pending = [(event_type, file_path)]
+                    loop.call_soon_threadsafe(drain, pending)
+                else:
+                    pending.append((event_type, file_path))
+
+        def forward_source(event_type: str, file_path: Path) -> None:
+            nonlocal pending
+            # Later rejects need their own drain, behind this event's records.
+            with batch_lock:
+                pending = None
+                loop.call_soon_threadsafe(
+                    self._record_source_event, event_type, file_path
+                )
+
         # Events are handed to `submit_event` directly (thread-safe, no loop
         # hop). `submit_event` records the queue result itself, so the
         # producer-side status counters keep working. The consumer was built
@@ -890,11 +931,12 @@ class RealtimeStartupMixin:
             loop,
             root_path=watch_path,
             queue_result_callback=self._handle_queue_result,
-            source_event_callback=forward_to_loop(loop, self._record_source_event),
+            source_event_callback=forward_source,
             filtered_event_callback=forward_to_loop(loop, self._record_filtered_event),
             admission_callback=self._should_admit_realtime_event,
             events_lost_callback=on_events_lost,
             submit_callback=submit_callback,
+            excluded_event_callback=forward_excluded,
         )
 
         observer = _create_watchdog_observer()

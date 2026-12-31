@@ -75,6 +75,8 @@ class RealtimePathFilter:
         settings: RealtimePathFilterSettings | None = None,
     ) -> None:
         self._engine: RustIgnoreMatcher | None = None
+        # The configured excludes alone; see excluded_directory_of.
+        self._config_engine: RustIgnoreMatcher | None = None
         self._engine_initialized = False
         self._engine_initialization_failed = False
         self._ignore_engine_degraded = False
@@ -125,6 +127,23 @@ class RealtimePathFilter:
         warns once, as it does for a file.
         """
         return bool(self._ignore_rule_matches(dir_path, is_dir=True))
+
+    def excluded_directory_of(self, file_path: Path) -> Path | None:
+        """The topmost directory above ``file_path`` that the config excludes.
+
+        Call it after ``should_index`` rejected the file. Returns None when no
+        configured exclude covers the file's directory: a ``.gitignore`` can
+        change, so nothing may be kept for a directory only it excludes.
+        """
+        engine = self._config_engine
+        if engine is None or self._engine is None:
+            return None
+        directory = self._engine_path(file_path).parent
+        if engine.matches(directory, is_dir=True) is None:
+            return None
+        while engine.matches(directory.parent, is_dir=True) is not None:
+            directory = directory.parent
+        return directory
 
     def admits_new_directory(self, dir_path: Path) -> bool:
         """Return whether a created directory may start an indexing walk.
@@ -177,9 +196,13 @@ class RealtimePathFilter:
             settings = self._settings or RealtimePathFilterSettings()
             try:
                 from chunkhound.utils.ignore_engine import (
+                    build_config_exclude_engine,
                     build_repo_aware_ignore_engine,
                 )
 
+                self._config_engine = build_config_exclude_engine(
+                    self._root, settings.config_excludes
+                )
                 self._engine = build_repo_aware_ignore_engine(
                     self._root,
                     list(settings.ignore_sources),

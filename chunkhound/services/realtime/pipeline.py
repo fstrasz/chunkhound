@@ -77,6 +77,7 @@ class RealtimePipelineMixin:
     _EMBED_RETRY_MAX_SECONDS: float
     services: DatabaseServices
     _utc_now: Callable[[], Any]
+    _excluded_dir_snapshots: dict[Path, tuple[str, frozenset[str]]]
     _embedding_repair_task: asyncio.Task[None] | None = None
     _repair_wake: asyncio.Event
     _index_generation: int
@@ -174,12 +175,18 @@ class RealtimePipelineMixin:
         event_type: str,
         file_path: Path,
         should_index: bool,
+        *,
+        excluded_dir: Path | None = None,
     ) -> bool:
         if should_index:
             return True
         if event_type != "deleted":
             return False
         try:
+            if excluded_dir is not None and not self._may_be_indexed_under(
+                file_path, excluded_dir
+            ):
+                return False
             return self.services.provider.get_file_by_path(str(file_path)) is not None
         except DatabaseTemporarilyUnavailableError:
             # Another owner (a Rust realtime batch or compaction) currently
@@ -193,6 +200,41 @@ class RealtimePipelineMixin:
                 f"Realtime delete admission lookup failed for {file_path}: {error}"
             )
             return False
+
+    # Bound on kept excluded-directory snapshots; past it they start over.
+    _EXCLUDED_DIR_SNAPSHOTS_MAX = 8192
+
+    def _may_be_indexed_under(self, file_path: Path, excluded_dir: Path) -> bool:
+        """False when ``excluded_dir``'s snapshot proves ``file_path`` has no row.
+
+        A re-install deletes tens of thousands of files under node_modules/,
+        and asking the database about each one holds up the edits behind them.
+        The indexed paths under the excluded directory are read once, and a
+        delete with no row there is rejected without a query. True means "ask
+        the database": the file's key does not lie under the snapshot's prefix
+        (a link inside the directory resolves elsewhere), or the snapshot lists
+        the file, which the point lookup then confirms.
+        """
+        provider: Any = self.services.provider
+        base_dir = provider.get_base_directory()
+        resolved_base_dir = provider.get_resolved_base_directory()
+        key = normalize_path_for_lookup(
+            file_path, base_dir, resolved_base_dir=resolved_base_dir
+        )
+        snapshots = self._excluded_dir_snapshots
+        snapshot = snapshots.get(excluded_dir)
+        if snapshot is None:
+            prefix = normalize_path_for_lookup(
+                excluded_dir, base_dir, resolved_base_dir=resolved_base_dir
+            )
+            snapshot = (prefix, provider.snapshot_file_paths_under_directory(prefix))
+            if len(snapshots) >= self._EXCLUDED_DIR_SNAPSHOTS_MAX:
+                snapshots.clear()
+            snapshots[excluded_dir] = snapshot
+        prefix, indexed_paths = snapshot
+        if key != prefix and not key.startswith(prefix + "/"):
+            return True
+        return key in indexed_paths
 
     def _record_translation_error(self) -> None:
         self._translation_error_count += 1

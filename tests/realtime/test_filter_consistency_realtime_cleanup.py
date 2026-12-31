@@ -234,6 +234,69 @@ async def test_watchdog_delete_admits_previously_indexed_excluded_file(
         services.provider.disconnect()
 
 
+@pytest.mark.asyncio
+async def test_excluded_delete_burst_reads_directory_once_and_cleans_indexed_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-install deletes tens of thousands of files under node_modules/. The
+    database is asked about the excluded directory once, not about each file,
+    and a file indexed there before the exclude still has its delete queued."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    db_path = tmp_path / "excluded-burst.duckdb"
+    config = Config(
+        target_dir=root,
+        database={"path": str(db_path), "provider": "duckdb"},
+        indexing={"include": ["**/*.js"], "realtime_backend": "watchdog"},
+    )
+    services = create_services(db_path, config)
+    provider = services.provider
+    provider.connect()
+    try:
+        stale = root / "node_modules" / "pkg" / "stale.js"
+        _seed_indexed_file(provider, root, stale)
+        service = RealtimeIndexingService(services, config)
+        submitted: list[tuple[str, Path]] = []
+        handler = SimpleEventHandler(
+            config=config,
+            loop=asyncio.get_running_loop(),
+            root_path=root,
+            admission_callback=service._should_admit_realtime_event,
+            submit_callback=_collecting_submit(submitted),
+        )
+        # The database is the external boundary: count what it is asked.
+        calls = {"get_file_by_path": 0, "snapshot_file_paths_under_directory": 0}
+
+        def count(name: str) -> None:
+            original = getattr(provider, name)
+
+            def wrapper(*args: object, **kwargs: object) -> object:
+                calls[name] += 1
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(provider, name, wrapper)
+
+        for name in calls:
+            count(name)
+
+        for i in range(25):
+            for folder in ("pkg", "other/deep"):
+                handler.dispatch(
+                    FileDeletedEvent(str(root / "node_modules" / folder / f"f{i}.js"))
+                )
+        assert calls == {
+            "get_file_by_path": 0,
+            "snapshot_file_paths_under_directory": 1,
+        }
+        assert submitted == []
+
+        handler.dispatch(FileDeletedEvent(str(stale)))
+        assert submitted == [("deleted", stale)]
+    finally:
+        provider.disconnect()
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="git required")
 @pytest.mark.asyncio
 async def test_watchman_translation_filters_gitignored_worktree_file(
@@ -818,7 +881,13 @@ async def test_admission_error_drops_only_that_event(
     def unresolvable(_path: str) -> str:
         raise OSError("symlink loop")
 
-    def admit(event_type: str, _path: Path, allowed: bool) -> bool:
+    def admit(
+        event_type: str,
+        _path: Path,
+        allowed: bool,
+        *,
+        excluded_dir: Path | None = None,
+    ) -> bool:
         if event_type == "deleted":
             raise RuntimeError("database unavailable")
         return allowed

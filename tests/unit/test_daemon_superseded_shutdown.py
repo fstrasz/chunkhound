@@ -102,7 +102,7 @@ async def _supersede_and_wait_for_exit(
                     asyncio.shield(run_task), timeout=_SHUTDOWN_BOUND_SECONDS
                 )
                 exited = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
         finally:
             daemon._shutdown_event.set()
