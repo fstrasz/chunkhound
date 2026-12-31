@@ -45,7 +45,7 @@ pub use types::{
     Batch, ChangeChunk, EventKind, Operation, OverflowSnapshot, OverflowState, ResyncRequest,
     RetryPlan, RunFinished, RunOutcome, Stats, SubmitOutcome, SubmitRejectReason, DEBOUNCE_SECONDS,
     DEFAULT_MAX_FILES, DEFAULT_MAX_WAIT_SECONDS, EVENT_BUFFER_CAPACITY, EVENT_DEDUP_WINDOW_SECONDS,
-    MAX_RETRY_BUDGET, RETRY_BASE_DELAY_SECONDS,
+    MAX_RETRY_BACKOFF_DOUBLINGS, RETRY_BASE_DELAY_SECONDS,
 };
 
 #[cfg(test)]

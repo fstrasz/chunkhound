@@ -19,9 +19,9 @@ pub const DEBOUNCE_SECONDS: f64 = 0.5;
 /// Base delay for the database-busy retry backoff (Python
 /// `_RETRY_BASE_DELAY_SECONDS`, service.py:110).
 pub const RETRY_BASE_DELAY_SECONDS: f64 = 0.1;
-/// Retry budget shared by database-busy retries (Python `_MAX_RETRY_BUDGET`,
-/// service.py:109).
-pub const MAX_RETRY_BUDGET: u32 = 5;
+/// Doublings after which the database-busy backoff stops growing, so work that
+/// waits out a long hold runs within 4 s of its end.
+pub const MAX_RETRY_BACKOFF_DOUBLINGS: u32 = 5;
 /// Default flush trigger: number of ready files.
 pub const DEFAULT_MAX_FILES: usize = 100;
 /// Default flush trigger: age of the oldest pending file, in seconds.
@@ -178,7 +178,8 @@ pub struct OverflowSnapshot {
 pub struct RetryPlan {
     /// Attempt number, counting from 1.
     pub attempt: u32,
-    /// Delay before the retry becomes ready, in seconds (base × 2^n × jitter).
+    /// Delay before the retry becomes ready, in seconds (base × 2^n × jitter,
+    /// with n capped).
     pub delay_seconds: f64,
 }
 
@@ -187,8 +188,7 @@ pub struct RetryPlan {
 pub struct RunFinished {
     /// Set when the batch was requeued for a retry.
     pub retry: Option<RetryPlan>,
-    /// Set when the run failed outright or its retry budget was exhausted: the
-    /// batch paths were recorded as failed.
+    /// Set when the run failed: the batch paths were recorded as failed.
     pub failed: bool,
 }
 

@@ -7,7 +7,7 @@ use super::types::{
     Batch, ChangeChunk, EventKind, Operation, OverflowSnapshot, OverflowState, ResyncRequest,
     RetryPlan, RunFinished, RunOutcome, Stats, SubmitOutcome, SubmitRejectReason, DEBOUNCE_SECONDS,
     DEFAULT_MAX_FILES, DEFAULT_MAX_WAIT_SECONDS, EVENT_BUFFER_CAPACITY, EVENT_DEDUP_WINDOW_SECONDS,
-    EVENT_HISTORY_CAPACITY, EVENT_HISTORY_RETENTION_SECONDS, MAX_RETRY_BUDGET,
+    EVENT_HISTORY_CAPACITY, EVENT_HISTORY_RETENTION_SECONDS, MAX_RETRY_BACKOFF_DOUBLINGS,
     RETRY_BASE_DELAY_SECONDS,
 };
 
@@ -27,8 +27,8 @@ pub struct RealtimeConsumerConfig {
     pub event_buffer_capacity: usize,
     /// Base delay for the database-busy retry backoff.
     pub retry_base_delay_seconds: f64,
-    /// Retry budget shared by database-busy retries.
-    pub max_retry_budget: u32,
+    /// Doublings after which the database-busy backoff stops growing.
+    pub max_retry_backoff_doublings: u32,
     /// Seed for the retry jitter. Fixed by default so runs are reproducible.
     pub jitter_seed: u64,
 }
@@ -42,7 +42,7 @@ impl Default for RealtimeConsumerConfig {
             dedup_window_seconds: EVENT_DEDUP_WINDOW_SECONDS,
             event_buffer_capacity: EVENT_BUFFER_CAPACITY,
             retry_base_delay_seconds: RETRY_BASE_DELAY_SECONDS,
-            max_retry_budget: MAX_RETRY_BUDGET,
+            max_retry_backoff_doublings: MAX_RETRY_BACKOFF_DOUBLINGS,
             jitter_seed: 0x9E3779B97F4A7C15,
         }
     }
@@ -82,9 +82,9 @@ struct FolderRequest {
     /// Earliest time the request may enter a batch. The arrival time for a
     /// fresh request, `now + delay` for one requeued after a busy database.
     ready_at: f64,
-    /// Failed database-busy attempts for this request. A batch carrying only
-    /// folder requests has no file entries, so the request carries its own
-    /// retry state and the budget is measured from it too.
+    /// Database-busy attempts for this request. A batch carrying only folder
+    /// requests has no file entries, so the request carries its own retry state
+    /// and the backoff is measured from it too.
     retry_count: u32,
 }
 
@@ -358,8 +358,9 @@ impl RealtimeConsumerCore {
     ///
     /// * *done* — clears the batch; reserved follow-ups are queued on the next
     ///   poll.
-    /// * *database busy* — requeues the batch behind an exponential-backoff
-    ///   delay, or records the paths as failed once the budget is exhausted.
+    /// * *database busy* — requeues the batch behind a capped
+    ///   exponential-backoff delay, however long the hold lasts. Python reports
+    ///   busy only while a compaction or another Rust run holds the database.
     /// * *failed* — records the paths as failed.
     pub fn on_run_finished(&mut self, batch_id: u64, outcome: RunOutcome, now: f64) -> RunFinished {
         let Some(in_flight) = self.in_flight.take() else {
@@ -377,8 +378,8 @@ impl RealtimeConsumerCore {
         }
         self.forget_recent_events(&in_flight);
         // The batch is no longer in flight. Apply its outcome: a clean run
-        // settles it, a failure or an exhausted retry budget records the batch
-        // paths as failed, and a busy database requeues it behind a backoff.
+        // settles it, a failure records the batch paths as failed, and a busy
+        // database requeues it behind a backoff.
         match outcome {
             RunOutcome::Done => {
                 self.last_batch_outcome = Some(RunOutcome::Done);
@@ -400,9 +401,9 @@ impl RealtimeConsumerCore {
                 RunFinished::settled()
             }
             RunOutcome::DatabaseBusy => {
-                // The batch retry budget is shared by its file entries and its
-                // folder requests: a folder-only batch has no entries, so its
-                // attempts are measured on the requests themselves.
+                // The batch backoff is shared by its file entries and its folder
+                // requests: a folder-only batch has no entries, so its attempts
+                // are measured on the requests themselves.
                 let retry_count = in_flight
                     .entries
                     .iter()
@@ -410,15 +411,6 @@ impl RealtimeConsumerCore {
                     .chain(in_flight.folders.iter().map(|folder| folder.retry_count))
                     .max()
                     .unwrap_or(0);
-                if retry_count >= self.config.max_retry_budget {
-                    self.last_batch_outcome = Some(RunOutcome::Failed);
-                    self.record_failed(&in_flight);
-                    return RunFinished {
-                        retry: None,
-                        failed: true,
-                    };
-                }
-
                 let delay = self.backoff_delay(retry_count);
                 self.retries += 1;
                 self.last_batch_outcome = Some(RunOutcome::DatabaseBusy);
@@ -585,9 +577,11 @@ impl RealtimeConsumerCore {
 
     /// Retry delay for a database-busy run: base × 2^n × jitter, matching the
     /// Python `_RETRY_BASE_DELAY_SECONDS` / `random.uniform(0.75, 1.25)`
-    /// formula. Kept in one place so Milestone 2 does not repeat it.
+    /// formula, with n capped. Kept in one place so Milestone 2 does not repeat
+    /// it.
     fn backoff_delay(&mut self, retry_count: u32) -> f64 {
-        self.config.retry_base_delay_seconds * 2f64.powi(retry_count as i32) * self.jitter.factor()
+        let doublings = retry_count.min(self.config.max_retry_backoff_doublings);
+        self.config.retry_base_delay_seconds * 2f64.powi(doublings as i32) * self.jitter.factor()
     }
 
     fn record_overflow(&mut self, kind: EventKind, path: &Path, now: f64) {
@@ -737,7 +731,7 @@ impl RealtimeConsumerCore {
     fn on_folder_request(&mut self, prefix: &Path, operation: Operation, at: f64) {
         if let Some(existing) = self.folder_requests.iter_mut().find(|r| r.prefix == prefix) {
             // The latest request per prefix wins, as a fresh unit of work: it
-            // starts its own retry budget and is ready as soon as it arrives.
+            // starts its own backoff and is ready as soon as it arrives.
             existing.operation = operation;
             existing.ready_at = at;
             existing.retry_count = 0;
@@ -807,14 +801,12 @@ impl RealtimeConsumerCore {
     /// the batch was running is newer than the batch's own copy, so the newer
     /// one is kept and the stale one is dropped — last operation wins — but the
     /// newer one is not allowed to run before the retry delay has elapsed.
-    /// Everything else is re-queued with its retry state advanced, so a batch
-    /// that ends up empty of files still spends its attempts.
+    /// Everything else is re-queued with its retry state advanced.
     fn requeue(&mut self, in_flight: InFlightBatch, ready_at: f64, retry_count: u32) {
         for (path, entry) in in_flight.entries {
             if let Some(pending) = self.pending.get_mut(&path) {
                 // The newer entry supersedes the requeued one and keeps its own
-                // (reset) retry budget, so a path written steadily through
-                // repeated busy retries never exhausts the budget — intentional.
+                // (reset) retry count.
                 pending.ready_at = pending.ready_at.max(ready_at);
                 continue;
             }
@@ -830,7 +822,7 @@ impl RealtimeConsumerCore {
             );
         }
         // Folder requests are re-recorded so the next batch retries them, with
-        // their own retry state so a folder-only batch can exhaust the budget.
+        // their own retry state so a folder-only batch backs off too.
         for folder in in_flight.folders {
             if let Some(existing) = self
                 .folder_requests

@@ -496,29 +496,34 @@ fn database_busy_requeues_then_succeeds() {
 }
 
 #[test]
-fn retry_budget_exhaustion_records_the_path_as_failed() {
+fn a_long_database_hold_keeps_the_work_until_it_ends() {
     let mut core = core_with(1);
     core.on_event(EventKind::Modified, path("a.py"), 0.0);
 
+    // A compaction may hold the database for minutes.
+    let hold_ends_at = 660.0;
     let mut now = 0.6;
     let mut batch = core.poll(now).expect("first batch");
-    let mut attempts = 0;
-    loop {
+    while now < hold_ends_at {
         let finished = core.on_run_finished(batch.id, RunOutcome::DatabaseBusy, now);
-        if finished.failed {
-            break;
-        }
+        assert!(!finished.failed, "a busy database failed the work at {now}");
+        assert_eq!(core.pending_files(), vec![path("a.py")]);
         let plan = finished.retry.expect("retry scheduled");
-        attempts += 1;
+        // The backoff stops growing, so the work runs soon after the hold ends.
+        assert!(plan.delay_seconds <= 4.0, "waits {}s", plan.delay_seconds);
         now += plan.delay_seconds;
         batch = core.poll(now).expect("retry batch");
     }
+    assert_eq!(core.failed_paths(), Vec::<PathBuf>::new());
 
-    // The retry budget is 5, so five retries precede the exhausted attempt.
-    assert_eq!(attempts, 5);
+    // Any other error still ends in a reported failure.
+    assert_eq!(batch.files_to_change, vec![path("a.py")]);
+    assert!(
+        core.on_run_finished(batch.id, RunOutcome::Failed, now)
+            .failed
+    );
     assert_eq!(core.failed_paths(), vec![path("a.py")]);
-    assert_eq!(core.stats(now).retries, 5);
-    assert!(core.poll(now + 1.0).is_none());
+    assert!(core.poll(now + 10.0).is_none());
 }
 
 // -- retry keeps newer work for the same path ------------------------------
@@ -675,43 +680,24 @@ fn busy_requeue_keeps_the_latest_request_for_a_prefix() {
 }
 
 #[test]
-fn folder_only_retry_budget_exhausts_and_records_the_prefix() {
+fn a_busy_folder_only_batch_backs_off_and_stays_queued() {
     let mut core = core_with(100);
     core.on_event(EventKind::DirCreated, path("src"), 0.0);
 
     let mut now = 0.0;
     let mut batch = core.poll(now).expect("folder batch");
-    let mut attempts = 0;
-    let mut exhausted = false;
-    for _ in 0..10 {
+    for attempt in 1..=10 {
         let finished = core.on_run_finished(batch.id, RunOutcome::DatabaseBusy, now);
-        if finished.failed {
-            exhausted = true;
-            break;
-        }
         let plan = finished.retry.expect("retry scheduled");
-        attempts += 1;
+        assert_eq!(plan.attempt, attempt);
         // The retry waits for the backoff, even though the batch carries no
         // file entries.
         assert!(core.poll(now).is_none());
         now += plan.delay_seconds;
-        match core.poll(now) {
-            Some(next) => {
-                assert_eq!(next.dirs_to_index, vec![path("src")]);
-                batch = next;
-            }
-            None => break,
-        }
+        batch = core.poll(now).expect("retry batch");
+        assert_eq!(batch.dirs_to_index, vec![path("src")]);
     }
-
-    assert!(
-        exhausted,
-        "a folder-only batch must exhaust the 5-attempt retry budget"
-    );
-    assert_eq!(attempts, 5);
-    assert_eq!(core.failed_paths(), vec![path("src")]);
-    assert_eq!(core.stats(now).retries, 5);
-    assert!(core.poll(now + 10.0).is_none());
+    assert_eq!(core.failed_paths(), Vec::<PathBuf>::new());
 }
 
 // -- empty batch regression ------------------------------------------------
