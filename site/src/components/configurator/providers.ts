@@ -39,6 +39,8 @@ import {
   XINDU_SVG,
   HARYAI_SVG,
   VOIGHT_SVG,
+  NODECODE_SVG,
+  AIAPI_NETWORK_SVG,
   VERCEL_SVG,
   VLLM_SVG,
   VOYAGEAI_SVG,
@@ -630,6 +632,30 @@ export const llmProviders: ConfiguratorProviderOption[] = [
     requirements: [requirements.voightApiKey],
     recommendation:
       "<strong>Qwen3.8 27B</strong> (<code>qwen/qwen3.8-27b</code>) — 131K-context open model through Voight, a third-party OpenAI-compatible gateway. Research sends code to Voight and may incur charges.",
+  },
+  {
+    id: "nodecode",
+    name: "Nodecode",
+    svg: NODECODE_SVG,
+    description: "Recommended model: Cyber v1",
+    config: { provider: "nodecode", model: "nodecode-cyber-v1" },
+    apiKeyPlaceholder: "<YOUR_NODECODE_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.nodecodeApiKey],
+    recommendation:
+      "<strong>Cyber v1</strong> counts reasoning tokens toward the output limit. Choose a separate provider for embeddings.",
+  },
+  {
+    id: "aiapi-network",
+    name: "AI API (aiapi.network)",
+    svg: AIAPI_NETWORK_SVG,
+    description: "Recommended model: DeepSeek V4.1 Flash 1214",
+    config: { provider: "aiapi-network", model: "deepseek-v4.1-flash-1214" },
+    apiKeyPlaceholder: "<YOUR_AIAPI_NETWORK_API_KEY>",
+    group: "cloud",
+    requirements: [requirements.aiapiNetworkApiKey],
+    recommendation:
+      "<strong>DeepSeek V4.1 Flash 1214</strong> (<code>deepseek-v4.1-flash-1214</code>) — 1M-context model through AI API (aiapi.network), a third-party OpenAI-compatible API. Research sends code to AI API and may incur charges.",
   },
   {
     id: "anthropic",

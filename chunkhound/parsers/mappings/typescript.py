@@ -20,13 +20,13 @@ from chunkhound.parsers.mappings._shared.js_imports import (
     resolve_js_import,
 )
 from chunkhound.parsers.mappings._shared.js_query_patterns import (
-    COMMONJS_EXPORTS_SHORTHAND,
-    COMMONJS_MODULE_EXPORTS,
-    COMMONJS_NESTED_EXPORTS,
     GENERATOR_FUNCTION_DECLARATION,
     LEXICAL_DECLARATION_CONFIG,
-    TOP_LEVEL_CALL_STATEMENTS,
+    TOP_LEVEL_ASSIGNMENTS,
     TOP_LEVEL_IMPORTS,
+    TOP_LEVEL_STATEMENTS,
+    TOP_LEVEL_VARIABLES,
+    VAR_DECLARATION_CONFIG,
 )
 from chunkhound.parsers.mappings.base import BaseMapping
 from chunkhound.parsers.universal_engine import UniversalConcept
@@ -179,6 +179,8 @@ class TypeScriptMapping(BaseMapping, JSFamilyExtraction):
                     UNEXPORTED_TYPE_DECLARATIONS,
                     GENERATOR_FUNCTION_DECLARATION,
                     LEXICAL_DECLARATION_CONFIG,
+                    TOP_LEVEL_VARIABLES,
+                    VAR_DECLARATION_CONFIG,
                     # Top-level function/arrow declarators
                     """
                 (program
@@ -198,9 +200,7 @@ class TypeScriptMapping(BaseMapping, JSFamilyExtraction):
                     )
                 )
                 """,
-                    COMMONJS_MODULE_EXPORTS,
-                    COMMONJS_NESTED_EXPORTS,
-                    COMMONJS_EXPORTS_SHORTHAND,
+                    TOP_LEVEL_ASSIGNMENTS,
                 ]
             )
         elif concept == UniversalConcept.COMMENT:
@@ -210,9 +210,9 @@ class TypeScriptMapping(BaseMapping, JSFamilyExtraction):
         elif concept == UniversalConcept.IMPORT:
             return TOP_LEVEL_IMPORTS
         elif concept == UniversalConcept.BLOCK:
-            # BLOCK here means a top-level call statement only (describe/it,
-            # an IIFE, main(), app.listen(...)); never a nested block.
-            return TOP_LEVEL_CALL_STATEMENTS
+            # BLOCK here means a top-level statement only (describe/it, an IIFE,
+            # app.listen(...), exports.x = y, if); never a nested block.
+            return TOP_LEVEL_STATEMENTS
         return None
 
     # extract_name / extract_metadata / extract_content are inherited

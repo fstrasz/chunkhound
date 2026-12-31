@@ -18,6 +18,8 @@ import {
   FLUENCE_SVG,
   HARYAI_SVG,
   VOIGHT_SVG,
+  NODECODE_SVG,
+  AIAPI_NETWORK_SVG,
   ANTHROPIC_SVG,
   API_ROUTE_SVG,
   ATLASCLOUD_SVG,
@@ -391,5 +393,17 @@ export const requirements = {
     label: "Voight API key",
     provider: "voight",
     svg: VOIGHT_SVG,
+  }),
+  nodecodeApiKey: apiKeyRequirement({
+    id: "nodecode-api-key",
+    label: "Nodecode API key",
+    provider: "nodecode",
+    svg: NODECODE_SVG,
+  }),
+  aiapiNetworkApiKey: apiKeyRequirement({
+    id: "aiapi-network-api-key",
+    label: "AI API (aiapi.network) API key",
+    provider: "aiapi-network",
+    svg: AIAPI_NETWORK_SVG,
   }),
 } satisfies Record<string, ConfiguratorRequirement>;

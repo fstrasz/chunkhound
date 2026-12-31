@@ -13,10 +13,8 @@ mod types;
 
 mod ignore_matcher;
 mod pipeline;
-// Milestone 1 of the Rust realtime consumer has no callers yet; Milestone 2
-// wires it to Python and removes this allow. Scoped to the module so genuinely
-// dead code elsewhere still warns.
-#[allow(dead_code)]
+// The realtime consumer is wired to Python via `RustRealtimeConsumer`
+// (registered below); items only the tests reach are `#[cfg(test)]`.
 mod realtime;
 
 use crate::error::ScanError;
@@ -894,8 +892,17 @@ fn chunkhound_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
             .get_type_bound::<cancellation::PipelineCancelledError>(),
     )?;
     m.add_class::<pipeline::IndexingPipeline>()?;
+    m.add_function(wrap_pyfunction!(pipeline::delete_indexed_paths, m)?)?;
     m.add_class::<pipeline::PipelineReport>()?;
     m.add_class::<pipeline::ParseCallConfig>()?;
+    m.add_class::<realtime::RustRealtimeConsumer>()?;
+    // Single source of truth for the realtime batch flush triggers; the
+    // Python wrapper reads these instead of duplicating the literals.
+    m.add("DEFAULT_MAX_FILES", realtime::DEFAULT_MAX_FILES)?;
+    m.add(
+        "DEFAULT_MAX_WAIT_SECONDS",
+        realtime::DEFAULT_MAX_WAIT_SECONDS,
+    )?;
     m.add_class::<analytics::AnalyticsRecorder>()?;
     database_coordination::python::register(m)?;
 

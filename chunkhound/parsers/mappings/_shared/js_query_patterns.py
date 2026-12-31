@@ -14,7 +14,7 @@ LEXICAL_DECLARATION_CONFIG = """
 ) @definition
 """
 
-# var with any value type (JS/JSX only, any scope)
+# var with any value type (any scope)
 VAR_DECLARATION_CONFIG = """
 ; var with any value type (any scope)
 (variable_declaration
@@ -23,6 +23,17 @@ VAR_DECLARATION_CONFIG = """
         value: [(object) (array) (number) (string) (true) (false) (null) (undefined)] @init
     )
 ) @definition
+"""
+
+# const/let/var at the top level with any other value, such as express(),
+# new PrismaClient() or z.object({...}), or without one. A query can't exclude
+# node types, so extract_content() skips what the patterns above, the function
+# declarators and TOP_LEVEL_IMPORTS capture, and the results of IIFEs.
+TOP_LEVEL_VARIABLES = """
+; Top-level const/let/var with a computed value
+(program
+    [(lexical_declaration) (variable_declaration)] @definition @top_level_variable
+)
 """
 
 # function* name() {} (any scope, like function_declaration)
@@ -34,7 +45,9 @@ GENERATOR_FUNCTION_DECLARATION = """
 """
 
 # Top-level imports (UniversalConcept.IMPORT): ES imports, re-exports from
-# another module and CommonJS require
+# another module and CommonJS require. _is_require() and
+# _needs_no_variable_chunk() (js_family_extraction.py) repeat the pattern for
+# const x = require("module"): keep them in step.
 TOP_LEVEL_IMPORTS = """
 ; Top-level import statements
 (program
@@ -81,69 +94,39 @@ TOP_LEVEL_IMPORTS = """
 )
 """
 
-# Top-level call statements (UniversalConcept.BLOCK): describe/it/test, IIFEs,
-# main(), app.listen(...), top-level await. Assignment statements are
-# deliberately NOT captured; the CommonJS patterns below already own those.
-TOP_LEVEL_CALL_STATEMENTS = """
-; Top-level call statements (incl. top-level await)
+# Top-level assignments (UniversalConcept.DEFINITION): res.send = function () {},
+# Foo.prototype.bar = () => {}, module.exports = {...}. A query can't look through
+# a = b = value, so extract_content() skips the ones without a function, class,
+# object or array: they are part of TOP_LEVEL_STATEMENTS.
+TOP_LEVEL_ASSIGNMENTS = """
+; Top-level assignment of a function, class, object or array
 (program
     (expression_statement
-        [
-            (call_expression)
-            (await_expression (call_expression))
-        ]
-    ) @definition
-)
-"""
-
-# CommonJS patterns
-COMMONJS_MODULE_EXPORTS = """
-; CommonJS assignment: module.exports = ...
-(program
-    (expression_statement
-        (assignment_expression
-            left: (member_expression
-                object: (identifier) @lhs_module
-                property: (property_identifier) @lhs_exports
-            )
-            right: [(object) (array)] @init
-        ) @definition
-        (#eq? @lhs_module "module")
-        (#eq? @lhs_exports "exports")
+        (assignment_expression) @definition
     )
 )
 """
 
-COMMONJS_NESTED_EXPORTS = """
-; CommonJS nested assignment: module.exports.something = ...
+# Top-level statements (UniversalConcept.BLOCK): describe/it/test, IIFEs, main(),
+# app.listen(...), top-level await, exports.x = y, if, for, try. extract_content()
+# skips directives and what TOP_LEVEL_ASSIGNMENTS captures.
+TOP_LEVEL_STATEMENTS = """
+; Statements that run when the file is loaded
 (program
-    (expression_statement
-        (assignment_expression
-            left: (member_expression
-                object: (member_expression
-                    object: (identifier) @lhs_module_n
-                    property: (property_identifier) @lhs_exports_n
-                )
-            )
-            right: [(object) (array)] @init
-        ) @definition
-        (#eq? @lhs_module_n "module")
-        (#eq? @lhs_exports_n "exports")
-    )
-)
-"""
-
-COMMONJS_EXPORTS_SHORTHAND = """
-; CommonJS assignment: exports.something = ...
-(program
-    (expression_statement
-        (assignment_expression
-            left: (member_expression
-                object: (identifier) @lhs_exports
-            )
-            right: [(object) (array)] @init
-        ) @definition
-        (#eq? @lhs_exports "exports")
-    )
+    [
+        (expression_statement)
+        (if_statement)
+        (for_statement)
+        (for_in_statement)
+        (while_statement)
+        (do_statement)
+        (switch_statement)
+        (try_statement)
+        (throw_statement)
+        (return_statement)
+        (labeled_statement)
+        (with_statement)
+        (statement_block)
+    ] @definition
 )
 """

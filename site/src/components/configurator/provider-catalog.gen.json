@@ -1,6 +1,12 @@
 {
   "llm": [
     {
+      "id": "aiapi-network",
+      "requiresModel": true,
+      "customEndpointRequiresModel": true,
+      "authUrl": "https://aiapi.network/keys"
+    },
+    {
       "id": "aigrow",
       "requiresModel": true,
       "customEndpointRequiresModel": true,
@@ -137,6 +143,12 @@
       "requiresModel": true,
       "customEndpointRequiresModel": true,
       "authUrl": "https://console.trymorse.ai"
+    },
+    {
+      "id": "nodecode",
+      "requiresModel": true,
+      "customEndpointRequiresModel": true,
+      "authUrl": "https://nodecode.ai/account/keys"
     },
     {
       "id": "obscurify-ai",

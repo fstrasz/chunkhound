@@ -15,11 +15,10 @@ from chunkhound.parsers.mappings._shared.js_imports import (
     resolve_js_import,
 )
 from chunkhound.parsers.mappings._shared.js_query_patterns import (
-    COMMONJS_EXPORTS_SHORTHAND,
-    COMMONJS_MODULE_EXPORTS,
-    COMMONJS_NESTED_EXPORTS,
     GENERATOR_FUNCTION_DECLARATION,
     LEXICAL_DECLARATION_CONFIG,
+    TOP_LEVEL_ASSIGNMENTS,
+    TOP_LEVEL_VARIABLES,
     VAR_DECLARATION_CONFIG,
 )
 from chunkhound.parsers.mappings.javascript import JavaScriptMapping
@@ -197,6 +196,7 @@ class JSXMapping(JavaScriptMapping):
                 """,
                     GENERATOR_FUNCTION_DECLARATION,
                     LEXICAL_DECLARATION_CONFIG,
+                    TOP_LEVEL_VARIABLES,
                     VAR_DECLARATION_CONFIG,
                     # Top-level const/let function/arrow
                     """
@@ -217,9 +217,7 @@ class JSXMapping(JavaScriptMapping):
                     )
                 )
                 """,
-                    COMMONJS_MODULE_EXPORTS,
-                    COMMONJS_NESTED_EXPORTS,
-                    COMMONJS_EXPORTS_SHORTHAND,
+                    TOP_LEVEL_ASSIGNMENTS,
                 ]
             )
         elif concept == UniversalConcept.COMMENT:
@@ -227,7 +225,7 @@ class JSXMapping(JavaScriptMapping):
             (comment) @definition
             """
         elif concept in (UniversalConcept.IMPORT, UniversalConcept.BLOCK):
-            # Same top-level imports and call statements as JavaScript.
+            # Same top-level imports and statements as JavaScript.
             return super().get_query_for_concept(concept)
         return None
 
