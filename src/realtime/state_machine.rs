@@ -380,6 +380,7 @@ impl RealtimeConsumerCore {
         // paths as failed, and a busy database requeues it behind a backoff.
         match outcome {
             RunOutcome::Done => {
+                self.forget_recent_events(&in_flight);
                 self.last_batch_outcome = Some(RunOutcome::Done);
                 RunFinished::settled()
             }
@@ -650,6 +651,17 @@ impl RealtimeConsumerCore {
             EventKind::Deleted => self.on_delete(&path, event.at),
             EventKind::DirCreated => self.on_folder_request(&path, Operation::DirIndex, event.at),
             EventKind::DirDeleted => self.on_folder_request(&path, Operation::DirDelete, event.at),
+        }
+    }
+
+    /// Drop the dedup records of a finished batch's files.
+    ///
+    /// A repeated event is redundant only while the path's work is still
+    /// queued. The worker does not poll during a run, so an event that arrived
+    /// meanwhile is still buffered here and must count as new work.
+    fn forget_recent_events(&mut self, in_flight: &InFlightBatch) {
+        for (path, _) in &in_flight.entries {
+            self.recent_events.remove(path);
         }
     }
 

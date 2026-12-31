@@ -304,6 +304,25 @@ fn write_during_a_running_batch_lands_in_the_next_batch() {
 }
 
 #[test]
+fn write_buffered_until_the_run_finishes_is_indexed_afterwards() {
+    let mut core = core_with(1);
+    core.on_event(EventKind::Modified, path("a.py"), 0.0);
+    let first = core.poll(0.5).expect("first batch");
+
+    // The worker does not poll while it runs a batch, so this save is still in
+    // the event buffer when the run reports back.
+    core.on_event(EventKind::Modified, path("a.py"), 0.6);
+    core.on_run_finished(first.id, RunOutcome::Done, 0.7);
+
+    // It is new work with its own quiet period, not a duplicate of the save
+    // the finished run indexed.
+    assert!(core.poll(0.7).is_none());
+    assert_eq!(core.pending_files(), vec![path("a.py")]);
+    let second = core.poll(1.2).expect("batch for the newer save");
+    assert_eq!(second.files_to_change, vec![path("a.py")]);
+}
+
+#[test]
 fn repeated_writes_during_a_running_batch_do_not_debounce_the_follow_up() {
     let mut core = core_with(1);
     core.on_event(EventKind::Modified, path("a.py"), 0.0);
