@@ -148,6 +148,7 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
         self._index_generation = 0
         self._reset_embedding_repair_state()
         self.failed_files: set[str] = set()
+        self._warnings: dict[str | None, tuple[str, str]] = {}
         self._last_warning: str | None = None
         self._last_warning_at: str | None = None
         self._last_error: str | None = None
