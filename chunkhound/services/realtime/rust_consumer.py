@@ -408,8 +408,9 @@ class RustRealtimeConsumer:
             try:
                 discovered = self._folder_discovery(dir_path)
             except Exception as error:
-                # A discovery that raises fails the reconcile loudly (the core
-                # retries the batch) and never schedules a delete.
+                # A discovery that raises never schedules a delete. A busy
+                # database keeps the batch queued for retry; any other
+                # discovery error fails the batch.
                 logger.warning(
                     f"realtime rust consumer folder discovery failed for {dir_path}: "
                     f"{error}"
