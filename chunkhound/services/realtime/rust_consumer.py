@@ -5,7 +5,7 @@ producer routes events here; this class owns the worker's callbacks:
 
 - ``_run_batch`` runs one batch (delete pass, then the changes) through the
   shared Rust pipeline run core, inside the same database handover the bulk
-  path uses.
+  path uses. Deletes that match no row take no handover.
 - ``_discover_folder`` reconciles a folder: the files on disk that need
   indexing, plus the database rows under the same prefix that are no longer on
   disk (deletes). The daemon passes
@@ -473,6 +473,10 @@ class RustRealtimeConsumer:
         # the worker join.
         cancellation_token = batch.get("cancellation_token")
         try:
+            if not files_to_change and not self._any_indexed(
+                files_to_delete, dir_prefixes
+            ):
+                return "done"
             with rust_database_handover(provider):
                 self._holding = True
                 if files_to_delete or dir_prefixes:
@@ -520,6 +524,26 @@ class RustRealtimeConsumer:
         finally:
             self._holding = False
         return "done"
+
+    def _any_indexed(self, files: list[str], dir_prefixes: list[str]) -> bool:
+        """True when the index has a row for one of these deletes.
+
+        Waits for database ownership, so the answer includes what the run before
+        this one wrote, and Python reads the file only after its reconnect.
+        """
+        provider = self._services.provider
+        with provider.rust_pipeline_ownership:
+            if files and provider.execute_query(
+                "SELECT path FROM files "
+                f"WHERE path IN ({', '.join('?' * len(files))}) LIMIT 1",
+                files,
+            ):
+                return True
+            return any(
+                # The native delete reports a deleted project root as an error.
+                prefix == "." or provider.list_file_paths_under_directory(prefix)
+                for prefix in dir_prefixes
+            )
 
     def _record_progress(
         self, phase: str, _current: int = 0, _total: int = 0, *_args: Any
