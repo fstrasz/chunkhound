@@ -11,11 +11,13 @@ the database handover. They cover the Milestone 2 acceptance scenarios:
 - a failed batch leaves the database connected and retains ``last_error``
 - bulk ``run_rust_pipeline`` regression for the shared run-core extraction
 - a file edited while the MCP startup scan writes: no edit lost, no damage
+- MCP search during startup: the earlier index until all of it is updated
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import sys
@@ -52,6 +54,7 @@ from chunkhound.core.models import File  # noqa: E402
 from chunkhound.core.types.common import Language  # noqa: E402
 from chunkhound.database_factory import create_services  # noqa: E402
 from chunkhound.mcp_server.base import MCPServerBase  # noqa: E402
+from chunkhound.mcp_server.stdio import StdioMCPServer  # noqa: E402
 from chunkhound.providers.database.duckdb_provider import (  # noqa: E402
     DuckDBProvider,
 )
@@ -1132,3 +1135,123 @@ async def test_edit_during_startup_scan_is_kept_and_database_stays_readable(
         assert columns
         for table, column in columns:
             conn.execute(f'SELECT sum(hash("{column}")) FROM "{table}"').fetchone()
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_pre_startup_results_through_queued_batch(
+    tmp_path: Path, monkeypatch
+):
+    """A search during startup answers from the index as it was before.
+
+    The startup scan, then the realtime batch queued behind it, is paused in its
+    write phase. Searches must answer while it is paused, never with an error or
+    a part of the update, and show the whole update once both are done.
+    """
+    root, _db_dir, config = _make_config(tmp_path)
+    source = root / "source.py"
+    _write(source, "def shared_prefix_old():\n    return 1\n")
+
+    first = _Server(config)
+    await first.initialize()
+    await first._deferred_start_task
+    await first._scan_task
+    await first.cleanup()
+
+    _write(source, "def shared_prefix_new():\n    return 2\n", advance_mtime=10.0)
+
+    server = StdioMCPServer(config)
+    scan_paused, scan_gate = threading.Event(), threading.Event()
+    queue_paused, queue_gate = threading.Event(), threading.Event()
+    real_note = DuckDBProvider.note_rust_pipeline_progress
+    real_record = RustRealtimeConsumer._record_progress
+
+    def pausing_note(self: DuckDBProvider, phase: str) -> None:
+        if phase == "write-data" and not scan_paused.is_set():
+            (root / "late.py").write_text("def shared_prefix_late():\n    return 3\n")
+            scan_paused.set()
+            scan_gate.wait(timeout=30.0)
+        real_note(self, phase)
+
+    def pausing_record(self: RustRealtimeConsumer, phase: str, *args: Any) -> None:
+        if phase == "write-data" and not queue_paused.is_set():
+            queue_paused.set()
+            queue_gate.wait(timeout=30.0)
+        real_record(self, phase, *args)
+
+    monkeypatch.setattr(DuckDBProvider, "note_rust_pipeline_progress", pausing_note)
+    monkeypatch.setattr(RustRealtimeConsumer, "_record_progress", pausing_record)
+
+    incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    outgoing: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    request_ids = iter(range(1, 1_000_000))
+
+    async def request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        request_id = next(request_ids)
+        await incoming.put(
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        )
+        reply = await asyncio.wait_for(outgoing.get(), timeout=10.0)
+        assert reply["id"] == request_id
+        return reply["result"]
+
+    async def found() -> set[str]:
+        result = await request(
+            "tools/call",
+            {
+                "name": "search",
+                "arguments": {"type": "regex", "query": "def shared_prefix_[a-z]+"},
+            },
+        )
+        text = result["content"][0]["text"]
+        assert not result.get("isError"), text
+        return {
+            body for body in ("old", "new", "late") if f"shared_prefix_{body}" in text
+        }
+
+    async def caught_up() -> bool:
+        bodies = await found()
+        assert bodies in ({"old"}, {"new", "late"})
+        return bodies == {"new", "late"}
+
+    async with server.server_lifespan():
+        session = asyncio.create_task(
+            server.serve_connection(incoming.get, outgoing.put)
+        )
+        try:
+            await request(
+                "initialize",
+                {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "0.0.0"},
+                },
+            )
+            await incoming.put(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            )
+
+            await _wait_until_async(scan_paused.is_set, message="paused scan")
+            assert await found() == {"old"}
+            await _wait_until_async(
+                lambda: server.realtime_indexing.rust_consumer.status()["in_flight"],
+                message="queued batch",
+            )
+            for _ in range(5):
+                assert await found() == {"old"}
+            assert not queue_paused.is_set()
+
+            scan_gate.set()
+            async with asyncio.timeout(20.0):
+                while not queue_paused.is_set():
+                    assert await found() == {"old"}
+            for _ in range(5):
+                assert await found() == {"old"}
+
+            queue_gate.set()
+            await _wait_until_async(caught_up, timeout=20.0, message="whole update")
+        finally:
+            scan_gate.set()
+            queue_gate.set()
+            session.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await session
