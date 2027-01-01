@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -87,6 +88,7 @@ class _FakeRustConsumer:
     """A stand-in native consumer with a mutable status snapshot."""
 
     def __init__(self, pending: int) -> None:
+        self.joined = threading.Event()
         self.snapshot: dict = {
             "state": "collecting" if pending else "idle",
             "started": True,
