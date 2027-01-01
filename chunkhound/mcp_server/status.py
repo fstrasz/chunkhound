@@ -37,7 +37,8 @@ def derive_daemon_status(scan_progress: dict[str, Any] | None) -> dict[str, Any]
     # while a realtime batch holds the database (``database_held_by:
     # realtime_batch``). The hold is a short, expected handover window, not
     # loss of the index, so it must not flip query_ready or degrade status;
-    # searches during the window fail fast and recover when it ends.
+    # searches during the window fail fast and recover when it ends, except
+    # while startup catches up, when they use a copy of the index.
     query_ready = bool(progress.get("query_ready_at"))
 
     degraded = (

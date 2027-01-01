@@ -138,6 +138,8 @@ class RustRealtimeConsumer:
         # True while a batch holds the database for the Rust run; surfaced in
         # the status snapshot as the `releasing` state.
         self._holding = False
+        # Set once ``stop`` has joined the worker, even after ``stop`` returned.
+        self.joined = threading.Event()
 
     # ── lifecycle ───────────────────────────────────────────────────
 
@@ -161,6 +163,7 @@ class RustRealtimeConsumer:
         with self._lock:
             native = self._native
         if native is None:
+            self.joined.set()
             return True
         wait_seconds = (
             DEFAULT_STOP_TIMEOUT_SECONDS if timeout is None else max(timeout, 0.0)
@@ -170,6 +173,7 @@ class RustRealtimeConsumer:
         def _stop_native() -> None:
             try:
                 native.stop()
+                self.joined.set()
             except Exception as error:  # pragma: no cover - defensive
                 logger.warning(f"realtime rust consumer stop failed: {error}")
             finally:
@@ -281,6 +285,13 @@ class RustRealtimeConsumer:
     def _run_batch(self, batch: dict[str, Any]) -> str | dict[str, Any]:
         result = self._execute_batch(batch)
         outcome = result.get("outcome") if isinstance(result, dict) else result
+        startup_search = getattr(self._services.provider, "startup_search", None)
+        if (
+            startup_search is not None
+            and isinstance(result, dict)
+            and outcome == "failed"
+        ):
+            startup_search.note_failed_batch(result["error"])
         callback = self._on_batch_completed
         if callback is not None:
             try:

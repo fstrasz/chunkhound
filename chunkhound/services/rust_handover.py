@@ -6,7 +6,8 @@ lease. Python must disconnect first and reconnect afterwards. Releasing opens a
 Python connection and checkpoints, which damages a file another Rust run is
 writing, so a handover first waits for `db.rust_pipeline_ownership` and keeps it
 until Python has reconnected. The sequence —
-publish the ownership flag *before* the (possibly slow) release so concurrent
+move MCP searches to a copy of the index while an MCP server starts up, publish
+the ownership flag *before* the (possibly slow) release so concurrent
 submissions fast-fail for the whole window, tear down both the connection
 manager's and the serial executor's connections, and reconnect in `finally` even
 when the run raised — is subtle enough that it must live in one place.
@@ -16,8 +17,8 @@ and the realtime consumer share one definition.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 _OWNERSHIP_POLL_SECONDS = 0.05
@@ -28,37 +29,67 @@ def rust_database_handover(db: Any | None) -> Iterator[None]:
     """Hand the database file to a native Rust run once no other run owns it.
 
     Blocks the calling thread while it waits. On an event loop, use
-    ``rust_database_handover_async``.
+    ``run_with_rust_database``.
     """
     if db is None:
         yield
         return
-    with db.rust_pipeline_ownership, _release_and_reconnect(db):
-        yield
+    with db.rust_pipeline_ownership:
+        _release(db)
+        try:
+            yield
+        finally:
+            _reconnect(db)
 
 
-@asynccontextmanager
-async def rust_database_handover_async(db: Any) -> AsyncIterator[None]:
-    """``rust_database_handover`` that waits without blocking the event loop."""
+async def run_with_rust_database[T](db: Any, run: Callable[[], Awaitable[T]]) -> T:
+    """Await ``run()`` inside a handover, without blocking the event loop.
+
+    Once the database is owned, a cancellation reaches only ``run()``: the
+    release and the reconnect always complete before ownership is given up, and
+    the cancellation is raised afterwards.
+    """
     # Polled, not awaited in a thread: a cancelled wait then never leaves a
     # thread behind that takes the lock with nobody to release it.
     while not db.rust_pipeline_ownership.acquire(blocking=False):
         await asyncio.sleep(_OWNERSHIP_POLL_SECONDS)
+
+    loop = asyncio.get_running_loop()
+    cancelled = False
+
+    async def finish[R](future: asyncio.Future[R], *, cancel: bool = False) -> R:
+        nonlocal cancelled
+        while not future.done():
+            try:
+                await asyncio.wait({future})
+            except asyncio.CancelledError:
+                if cancel and not cancelled:
+                    future.cancel()
+                cancelled = True
+        return future.result()
+
     try:
-        with _release_and_reconnect(db):
-            yield
+        await finish(loop.run_in_executor(None, _release, db))
+        try:
+            if cancelled:
+                raise asyncio.CancelledError
+            result = await finish(asyncio.ensure_future(run()), cancel=True)
+        finally:
+            await finish(loop.run_in_executor(None, _reconnect, db))
     finally:
         db.rust_pipeline_ownership.release()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
-@contextmanager
-def _release_and_reconnect(db: Any) -> Iterator[None]:
-    """Release the database file, then reconnect. The caller holds ownership.
+def _release(db: Any) -> None:
+    """Release the database file. The caller holds ownership.
 
-    Publishes ``set_rust_pipeline_in_progress(True)`` before the release (so the
-    fast-fail guard is live for the whole, possibly seconds-long, checkpoint),
-    releases the database, and reconnects afterwards — including on failure —
-    so a long-lived server process is never left disconnected.
+    Searches move to a copy first, while the index can still be read; if that
+    fails, the database stays open and the error propagates. Then publishes
+    ``set_rust_pipeline_in_progress(True)`` before the release, so the
+    fast-fail guard is live for the whole, possibly seconds-long, checkpoint.
 
     Deliberately not gated on ``db.is_connected``: that property only reflects
     the connection manager's connection, not the executor's separate
@@ -67,25 +98,22 @@ def _release_and_reconnect(db: Any) -> Iterator[None]:
     safe to call.
 
     A release failure propagates (a native run must not start on an ambiguously
-    closed connection) but the reconnect below still runs.
+    closed connection), after a reconnect.
     """
-    release_error: Exception | None = None
+    startup_search = getattr(db, "startup_search", None)
+    if startup_search is not None:
+        startup_search.prepare_before_release()
     db.set_rust_pipeline_in_progress(True)
     try:
         db.release_for_rust_pipeline()
-    except Exception as error:  # noqa: BLE001 - re-raised below after the flag reset
-        release_error = error
-        # Release failed, so Rust never takes ownership — don't leave other
-        # callers fast-failing against a database Python still owns.
-        db.set_rust_pipeline_in_progress(False)
+    except Exception:
+        _reconnect(db)
+        raise
 
-    try:
-        if release_error is not None:
-            raise release_error
-        yield
-    finally:
-        # Reopen the Python-side DuckDB connection whether or not the Rust run
-        # succeeded. Clear the flag before connect(): connect()'s own
-        # defense-in-depth check would otherwise reject this trusted reconnect.
-        db.set_rust_pipeline_in_progress(False)
-        db.connect()
+
+def _reconnect(db: Any) -> None:
+    """Reopen the Python-side connection, so the process is never left without."""
+    # Clear the flag before connect(): connect()'s own defense-in-depth check
+    # would otherwise reject this trusted reconnect.
+    db.set_rust_pipeline_in_progress(False)
+    db.connect()

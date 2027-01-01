@@ -26,7 +26,7 @@ from chunkhound.interfaces.database_provider import DatabaseProvider
 from chunkhound.interfaces.embedding_provider import APIEmbeddingProvider
 from chunkhound.pipeline_bridge import run_rust_pipeline
 from chunkhound.services.progress_utils import _update_speed_field, format_bytes
-from chunkhound.services.rust_handover import rust_database_handover_async
+from chunkhound.services.rust_handover import run_with_rust_database
 
 
 class RustProgressBridge:
@@ -449,11 +449,13 @@ async def run_rust_indexing_phase(
     # tolerates already-closed connections), so it's always safe to call.
     # The release/reconnect sequence now lives in `rust_handover` so bulk
     # indexing and the realtime Rust consumer share one definition. The
-    # docstrings there cover the wait for another Rust run, the
-    # flag-before-release ordering, the deliberately ungated `db.is_connected`
-    # check, and the mandatory reconnect on failure.
-    async with rust_database_handover_async(db):
-        rust_stats = await run_rust_pipeline(
+    # docstrings there cover the wait for another Rust run, the copy an MCP
+    # server searches during startup, the flag-before-release ordering, the
+    # deliberately ungated `db.is_connected` check, and the mandatory reconnect
+    # on failure or cancellation.
+    rust_stats = await run_with_rust_database(
+        db,
+        lambda: run_rust_pipeline(
             files_to_process,
             db_path=db_path,
             project_root=project_root,
@@ -463,7 +465,8 @@ async def run_rust_indexing_phase(
             do_cleanup=do_cleanup,
             config=config,
             progress_callback=progress_cb,
-        )
+        ),
+    )
 
     diff_elapsed = 0.0
     compact_ran = False

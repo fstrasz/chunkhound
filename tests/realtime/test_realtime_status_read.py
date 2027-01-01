@@ -9,6 +9,7 @@ the next filesystem event, and could never show a stall past the threshold.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -79,6 +80,7 @@ class _FakeRustConsumer:
     """A stand-in native consumer with a mutable status snapshot."""
 
     def __init__(self, pending: int) -> None:
+        self.joined = threading.Event()
         self.snapshot: dict = {
             "state": "collecting" if pending else "idle",
             "started": True,

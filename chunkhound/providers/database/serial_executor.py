@@ -271,6 +271,20 @@ class SerialDatabaseExecutor:
                 "Rust indexing pipeline owns the database — retry once it finishes"
             )
 
+    def _raise_if_open_would_race_rust(self) -> None:
+        """Reject, in the DB thread, an operation that would reopen the file for Rust.
+
+        The guard can be raised after an operation was submitted. One that runs
+        before the disconnect still has its connection; one that runs after it
+        must not open a new one.
+        """
+        if self.is_rust_pipeline_in_progress() and not hasattr(
+            _executor_local, "connection"
+        ):
+            raise DatabaseRustPipelineInProgressError(
+                "Rust indexing pipeline owns the database — retry once it finishes"
+            )
+
     def execute_sync(
         self,
         provider: Any,
@@ -308,6 +322,8 @@ class SerialDatabaseExecutor:
         )
 
         def executor_operation() -> Any:
+            if not _bypass_rust_pipeline_guard:
+                self._raise_if_open_would_race_rust()
             # Get thread-local connection (created on first access)
             conn = get_thread_local_connection(provider)
 
@@ -368,6 +384,7 @@ class SerialDatabaseExecutor:
         loop = asyncio.get_running_loop()
 
         def executor_operation():
+            self._raise_if_open_would_race_rust()
             # Get thread-local connection (created on first access)
             conn = get_thread_local_connection(provider)
 

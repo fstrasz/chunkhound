@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # type-checkers only; avoid runtime hard dep
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from chunkhound.database_factory import DatabaseServices
     from chunkhound.embeddings import EmbeddingManager
     from chunkhound.llm_manager import LLMManager
+    from chunkhound.services.search_service import SearchService
 
 
 def has_reranker_support(embedding_manager: EmbeddingManager | None) -> bool:
@@ -203,6 +205,10 @@ async def handle_tool_call(
     config: Any = None,
     ensure_services: Callable[[str], Awaitable[DatabaseServices]] | None = None,
     analytics_recorder: Any = None,
+    *,
+    search_scope: Callable[
+        [], AbstractContextManager[SearchService | None]
+    ] = nullcontext,
 ) -> list[types.TextContent]:
     """Unified tool call handler for all MCP servers.
 
@@ -222,6 +228,9 @@ async def handle_tool_call(
         ensure_services: Optional lazy DB-service resolver for DB-backed tools
         analytics_recorder: Optional chunkhound_native.AnalyticsRecorder;
             None is a silent no-op (no analytics wired for this call site)
+        search_scope: Held from service resolution to the end of the tool. When
+            it yields a search service, the tool searches with that one and
+            the live database is not opened.
 
     Returns:
         List containing a single TextContent with JSON-formatted response
@@ -265,25 +274,28 @@ async def handle_tool_call(
         # Parse arguments (handles both string and typed values)
         parsed_args = parse_mcp_arguments(arguments)
 
-        resolved_services = services
-        if tool.requires_db:
-            if ensure_services is not None:
-                resolved_services = await ensure_services(tool_name)
-            elif resolved_services is None:
-                raise ServiceNotInitializedError(
-                    "Services not initialized. Call initialize() first."
-                )
+        with search_scope() as pinned_search:
+            resolved_services = services
+            if pinned_search is not None and services is not None:
+                resolved_services = services._replace(search_service=pinned_search)
+            elif tool.requires_db:
+                if ensure_services is not None:
+                    resolved_services = await ensure_services(tool_name)
+                elif resolved_services is None:
+                    raise ServiceNotInitializedError(
+                        "Services not initialized. Call initialize() first."
+                    )
 
-        # Execute tool
-        result = await execute_tool(
-            tool_name=tool_name,
-            services=resolved_services,
-            embedding_manager=embedding_manager,
-            arguments=parsed_args,
-            scan_progress=scan_progress,
-            llm_manager=llm_manager,
-            config=config,
-        )
+            # Execute tool
+            result = await execute_tool(
+                tool_name=tool_name,
+                services=resolved_services,
+                embedding_manager=embedding_manager,
+                arguments=parsed_args,
+                scan_progress=scan_progress,
+                llm_manager=llm_manager,
+                config=config,
+            )
 
         # Format response based on result type
         # - code_research tool returns raw markdown string (for rich formatting)

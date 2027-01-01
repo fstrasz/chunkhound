@@ -53,6 +53,10 @@ class SearchService(BaseService):
             self._single_hop_strategy = None
             self._multi_hop_strategy = None
 
+    def bound_to(self, database_provider: DatabaseProvider) -> "SearchService":
+        """Return a service like this one that searches another database."""
+        return SearchService(database_provider, self._embedding_provider, self._config)
+
     async def search_semantic(
         self,
         query: str,
