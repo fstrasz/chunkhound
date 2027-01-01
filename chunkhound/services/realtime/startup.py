@@ -492,6 +492,7 @@ class RealtimeStartupMixin:
             self.rust_consumer = None
         if consumer is None:
             return
+        self.rust_consumer_joined = consumer.joined
         timeout = self._RUST_CONSUMER_STOP_TIMEOUT_SECONDS
         try:
             # The native stop joins the worker thread. Run it in a thread so

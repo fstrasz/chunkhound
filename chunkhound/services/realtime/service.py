@@ -217,6 +217,9 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
         # a startup failure (there is no Python consumer to fall back to).
         self.rust_consumer: Any | None = None
         self._rust_consumer_lock = threading.Lock()
+        # Set once the worker of the last stopped consumer has ended; a bounded
+        # stop can return before that.
+        self.rust_consumer_joined: threading.Event | None = None
         # Serializes the no-loop fallback in _record_resync_error, when there
         # is no event loop thread to marshal a state update onto.
         self._resync_fallback_lock = threading.Lock()
@@ -283,6 +286,12 @@ class RealtimeIndexingService(RealtimeStartupMixin, RealtimePipelineMixin):
         # Keep backend resolution patched through the legacy compatibility
         # module path, which is still what many tests and callers target.
         return default_realtime_backend_for_current_install()
+
+    @property
+    def resync_active(self) -> bool:
+        """Whether a requested reconciliation, its retries included, has not ended."""
+        task = self._resync_dispatch_task
+        return task is not None and not task.done()
 
     def _rust_consumer_snapshot(self) -> dict[str, Any] | None:
         """The Rust consumer's status snapshot, or ``None`` when it is absent."""

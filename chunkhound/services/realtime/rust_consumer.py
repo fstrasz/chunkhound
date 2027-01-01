@@ -155,6 +155,8 @@ class RustRealtimeConsumer:
         self._queued_work: dict[tuple[str, str], int] = {}
         # Work a run took but did not apply: those rows keep their old text.
         self._unapplied_work: set[tuple[str, str]] = set()
+        # Set once ``stop`` has joined the worker, even after ``stop`` returned.
+        self.joined = threading.Event()
 
     # ── lifecycle ───────────────────────────────────────────────────
 
@@ -178,6 +180,7 @@ class RustRealtimeConsumer:
         with self._lock:
             native = self._native
         if native is None:
+            self.joined.set()
             return True
         wait_seconds = (
             DEFAULT_STOP_TIMEOUT_SECONDS if timeout is None else max(timeout, 0.0)
@@ -187,6 +190,7 @@ class RustRealtimeConsumer:
         def _stop_native() -> None:
             try:
                 native.stop()
+                self.joined.set()
             except Exception as error:  # pragma: no cover - defensive
                 logger.warning(f"realtime rust consumer stop failed: {error}")
             finally:
@@ -412,6 +416,14 @@ class RustRealtimeConsumer:
         result = self._execute_batch(batch, kept)
         outcome = result.get("outcome") if isinstance(result, dict) else result
         self._settle_work(batch, done=outcome == "done", kept=kept, started=started)
+        startup_search = getattr(self._services.provider, "startup_search", None)
+        if startup_search is not None:
+            startup_search.note_batch(
+                result["error"]
+                if isinstance(result, dict) and outcome == "failed"
+                else None,
+                kept,
+            )
         callback = self._on_batch_completed
         if callback is not None:
             try:

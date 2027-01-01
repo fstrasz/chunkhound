@@ -19,9 +19,10 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
 
@@ -32,6 +33,7 @@ from chunkhound.core.exceptions.core import ConfigurationError
 from chunkhound.database_factory import DatabaseServices, create_services
 from chunkhound.embeddings import EmbeddingManager
 from chunkhound.llm_manager import LLMManager
+from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
     DatabaseRustPipelineInProgressError,
@@ -43,6 +45,8 @@ from chunkhound.services.directory_indexing_service import (
 from chunkhound.services.embedding_service import best_effort_embedding_result
 from chunkhound.services.realtime import RealtimeStartupStatusTracker
 from chunkhound.services.realtime.service import RealtimeIndexingService
+from chunkhound.services.search_service import SearchService
+from chunkhound.services.startup_search import StartupSearch
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.utils.rust_ignore_matcher import (
     RealtimeNativeError,
@@ -79,6 +83,7 @@ from .common import (  # noqa: E402
 )
 
 _DATABASE_CLOSE_TIMEOUT_SECONDS = 10.0
+_STARTUP_SEARCH_POLL_SECONDS = 0.25
 
 
 class MCPServerBase(ABC):
@@ -147,6 +152,10 @@ class MCPServerBase(ABC):
         self._realtime_failure_recorded = False
         self._realtime_native_too_old = False
         self._scan_task: asyncio.Task | None = None
+        self._startup_search: StartupSearch | None = None
+        self._startup_search_task: asyncio.Task[None] | None = None
+        # Queue failures that a later successful scan made up for.
+        self._reconciled_queue_failures = 0
         self._scan_lock = asyncio.Lock()
         # The number of scans started, and the number of the latest scan that
         # succeeded. Both are written under _scan_lock. The initial-scan retry
@@ -496,6 +505,7 @@ class MCPServerBase(ABC):
                     config=self.config,
                     embedding_manager=self.embedding_manager,
                 )
+                self._arm_startup_search(self.services)
 
                 # Determine target path for scanning and watching
                 if self.args and hasattr(self.args, "path"):
@@ -629,6 +639,7 @@ class MCPServerBase(ABC):
                 self._scan_task = asyncio.create_task(
                     self._initial_scan_without_realtime(target_path)
                 )
+                self._finish_startup_search_after(self._scan_task)
                 return
             self.realtime_indexing = RealtimeIndexingService(
                 self.services,
@@ -648,11 +659,115 @@ class MCPServerBase(ABC):
             self._scan_task = asyncio.create_task(
                 self._coordinated_initial_scan(target_path, monitoring_task)
             )
+            self._finish_startup_search_after(self._scan_task)
         except Exception as e:
             self.debug_log(f"Deferred connect/start failed: {e}")
             self._set_startup_failure(
                 f"Deferred connect/start failed: {e}",
             )
+
+    def _arm_startup_search(self, services: DatabaseServices) -> None:
+        """Keep search answering while this server's startup writes to the index."""
+        self._startup_search = None
+        provider: Any = services.provider
+        if self._realtime_disabled() or not isinstance(provider, DuckDBProvider):
+            return
+        self._reconciled_queue_failures = 0
+        self._startup_search = provider.startup_search = StartupSearch(
+            provider,
+            cast(SearchService, services.search_service),
+            self._startup_log,
+        )
+
+    def _finish_startup_search_after(self, scan_task: asyncio.Task[None]) -> None:
+        if self._startup_search is not None:
+            self._startup_search_task = asyncio.create_task(
+                self._finish_startup_search(self._startup_search, scan_task)
+            )
+
+    async def _finish_startup_search(
+        self, startup_search: StartupSearch, scan_task: asyncio.Task[None]
+    ) -> None:
+        """Return searches to the live index once startup has caught up.
+
+        While something startup had to index is missing, searches stay on the
+        copy and ``scan_error`` says why. Only a successful scan clears that, so
+        one is requested once.
+        """
+        await asyncio.wait({scan_task})
+        self._startup_log("startup search: initial scan ended, waiting for the queue")
+        rescan_requested = False
+        try:
+            while not startup_search.finish_startup(self._startup_caught_up):
+                realtime = self.realtime_indexing
+                if (
+                    startup_search.holds_copy
+                    and self._scan_progress.get("scan_error")
+                    and not rescan_requested
+                    and realtime is not None
+                    and not realtime.resync_active
+                ):
+                    rescan_requested = True
+                    await realtime.request_resync("startup_catch_up_incomplete")
+                await asyncio.sleep(_STARTUP_SEARCH_POLL_SECONDS)
+            await asyncio.get_running_loop().run_in_executor(
+                None, startup_search.close_copy
+            )
+        except Exception as error:
+            self.debug_log(f"Startup search did not finish: {error}", always=True)
+            if startup_search.holds_copy:
+                self._scan_progress["scan_error"] = (
+                    "Search still uses the index from before startup: "
+                    f"could not tell whether startup caught up: {error}"
+                )
+
+    def _startup_caught_up(self) -> bool:
+        """Whether the live index holds everything startup had to index.
+
+        Called while no writer can start, after the initial scan ended.
+        """
+        realtime = self.realtime_indexing
+        if self._scan_lock.locked() or (
+            realtime is not None and realtime.resync_active
+        ):
+            return False
+        consumer = realtime.rust_consumer if realtime is not None else None
+        if consumer is not None:
+            status = consumer.status()
+            if not status["stopped"] and any(
+                status[count]
+                for count in (
+                    "event_buffer_len",
+                    "pending",
+                    "pending_folders",
+                    "in_flight",
+                )
+            ):
+                return False
+        assert self._startup_search is not None and self.services is not None
+        if not self._startup_search.holds_copy:
+            return True
+        if not self._scan_progress.get("scan_error"):
+            reason = None
+            if self._queue_failures() > self._reconciled_queue_failures:
+                reason = "some files changed during startup could not be indexed"
+            elif not self.services.provider.is_connected:
+                reason = "the updated index could not be reopened"
+            if reason is None:
+                return True
+            self._scan_progress["scan_error"] = (
+                f"Search still uses the index from before startup: {reason}"
+            )
+        return False
+
+    def _queue_failures(self) -> int:
+        """Paths the realtime queue gave up on, counting a dead worker as one more."""
+        realtime = self.realtime_indexing
+        consumer = realtime.rust_consumer if realtime is not None else None
+        if consumer is None:
+            return 0
+        status = consumer.status()
+        return int(status["failed"]) + bool(status["stopped"])
 
     async def await_startup_barrier(self) -> None:
         """Block daemon exposure until strict realtime startup requirements pass.
@@ -1210,6 +1325,7 @@ class MCPServerBase(ABC):
                 return False
             self._scan_generation += 1
             generation = self._scan_generation
+            queue_failures = 0
             execution_started_monotonic = time.monotonic()
             lock_wait_duration = self._duration_seconds(
                 scan_lock_wait_started_monotonic,
@@ -1243,6 +1359,9 @@ class MCPServerBase(ABC):
                             self._scan_progress["files_processed"] = int(match.group(1))
                             self._scan_progress["chunks_created"] = int(match.group(2))
                     self.debug_log(message)
+
+                if self._startup_search is not None:
+                    queue_failures = self._queue_failures()
 
                 # Create indexing service for background scan
                 services = self.services
@@ -1296,6 +1415,7 @@ class MCPServerBase(ABC):
                     daemon_visible=daemon_visible,
                 )
                 self._last_successful_scan_generation = generation
+                self._reconciled_queue_failures = queue_failures
                 return True
 
             except Exception as e:
@@ -1324,6 +1444,8 @@ class MCPServerBase(ABC):
             raise RuntimeError("Services not initialized")
 
         provider = self.services.provider
+        startup_search = self._startup_search
+        realtime = self.realtime_indexing
         loop = asyncio.get_running_loop()
         future = loop.create_future()
 
@@ -1351,6 +1473,10 @@ class MCPServerBase(ABC):
         def _run_close() -> None:
             error: Exception | None = None
             try:
+                if startup_search is not None:
+                    startup_search.wait_for_writers(
+                        realtime.rust_consumer_joined if realtime else None
+                    )
                 # close() is the authoritative cleanup API when available.
                 # Do not fall back to disconnect() after a close() failure: some
                 # providers implement close() by delegating to disconnect(), so a
@@ -1359,6 +1485,8 @@ class MCPServerBase(ABC):
                     provider.close()
                 else:
                     provider.disconnect()
+                if startup_search is not None:
+                    startup_search.close_copy()
             except Exception as exc:
                 error = exc
                 self.debug_log(
@@ -1382,6 +1510,9 @@ class MCPServerBase(ABC):
         cleanup calls reuse that same in-flight attempt instead of starting a
         second one.
         """
+        if self._startup_search is not None:
+            self._startup_search.stop_admission()
+
         if (
             self._deferred_start_task is not None
             and not self._deferred_start_task.done()
@@ -1413,6 +1544,10 @@ class MCPServerBase(ABC):
             except asyncio.CancelledError:
                 pass
 
+        if self._startup_search_task is not None:
+            self._startup_search_task.cancel()
+            await asyncio.wait({self._startup_search_task})
+
         # Stop real-time indexing
         if self.realtime_indexing:
             self.debug_log("Stopping real-time indexing service")
@@ -1420,6 +1555,8 @@ class MCPServerBase(ABC):
 
         if self.services and (
             self.services.provider.is_connected
+            # A Rust run that still holds the database has it disconnected.
+            or self._startup_search is not None
             or self._provider_close_future is not None
         ):
             self.debug_log("Closing database connection")
@@ -1681,6 +1818,11 @@ class MCPServerBase(ABC):
                 config=self.config,
                 ensure_services=self.ensure_tool_services,
                 analytics_recorder=self.analytics_recorder,
+                search_scope=(
+                    self._startup_search.pin_search
+                    if params.name == "search" and self._startup_search is not None
+                    else nullcontext
+                ),
             )
             return types.CallToolResult(
                 content=list(text_contents),
