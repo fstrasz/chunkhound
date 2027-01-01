@@ -1626,7 +1626,8 @@ class MCPServerBase(ABC):
         calling MCP tool handler returns an explicit error instead of
         silently returning empty results.  _compact_finalize() /
         run_rust_indexing_phase() restore the connection when the
-        respective owner finishes.
+        respective owner finishes.  MCP searches during startup do not get
+        here: they use the copy held by StartupSearch.
         """
         assert self.services is not None
         if self.services.provider.is_connected:
