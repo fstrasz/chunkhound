@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import duckdb
@@ -40,6 +41,10 @@ from chunkhound.providers.database.duckdb.embedding_repository import (
     DuckDBEmbeddingRepository,
 )
 from chunkhound.providers.database.duckdb.file_repository import DuckDBFileRepository
+from chunkhound.providers.database.duckdb.search_snapshot import (
+    SearchSnapshot,
+    copy_search_tables,
+)
 from chunkhound.utils.duckdb_paths import duckdb_compaction_paths
 from chunkhound.utils.logging_guard import log_if_not_mcp
 from chunkhound.providers.database.like_utils import escape_like_pattern
@@ -84,6 +89,7 @@ def _atomic_replace(src: Path | str, dst: Path | str) -> None:
 # Type hinting only
 if TYPE_CHECKING:
     from chunkhound.core.config.database_config import DatabaseConfig
+    from chunkhound.services.startup_search import StartupSearch
 
 from chunkhound.providers.database.duckdb.schema_constants import (
     _CHUNKS_COLUMN_NAMES,
@@ -287,6 +293,12 @@ class DuckDBProvider(SerialDatabaseProvider):
             self._connection_manager, self
         )
         self._embedding_repository.set_provider_instance(self)
+
+        # Set by the MCP server that indexes this database at startup.
+        self.startup_search: StartupSearch | None = None
+        # Held while the connection manager's connection is copied from or
+        # compaction swaps the file under it.
+        self._search_copy_lock = threading.Lock()
 
         self._metrics: dict[str, dict[str, float | int]] = {
             "chunks": {
@@ -627,6 +639,46 @@ class DuckDBProvider(SerialDatabaseProvider):
                     f"{'; '.join(failures)}"
                 ),
             )
+
+    def create_search_snapshot(self) -> SearchSnapshot | None:
+        """Copy the committed search data to a private file and open it read-only.
+
+        Runs on the calling thread, so the executor keeps serving searches.
+        Returns None when no file is indexed yet.
+
+        Raises:
+            DatabaseError: if the copy could not be made or opened.
+        """
+        assert self.config is not None  # the server always configures its provider
+        directory = TemporaryDirectory(
+            prefix="chunkhound-search-", ignore_cleanup_errors=True
+        )
+        path = Path(directory.name) / "chunks.db"
+        reader = DuckDBProvider(
+            path,
+            self._base_directory,
+            config=self.config.model_copy(update={"path": path, "read_only": True}),
+        )
+        snapshot = SearchSnapshot(directory, reader)
+        try:
+            with self._search_copy_lock:
+                tables = copy_search_tables(self.connection, path)
+            if not tables:
+                snapshot.close()
+                return None
+            reader.connect()
+            for table in tables:
+                reader.execute_query(f"SELECT COUNT(*) FROM {table}")
+        except Exception as e:
+            snapshot.close()
+            raise DatabaseError(
+                operation="create_search_snapshot",
+                reason=(
+                    "could not copy the index, so search could not keep "
+                    f"answering during the update: {e}"
+                ),
+            ) from e
+        return snapshot
 
     def disconnect(self, skip_checkpoint: bool = False) -> None:
         """Close database connection with optional checkpointing - delegate to connection manager."""
@@ -1544,7 +1596,11 @@ class DuckDBProvider(SerialDatabaseProvider):
             return 0
         if state.get("transaction_active", False):
             raise RuntimeError("Cannot compact database while a transaction is active")
+        with self._search_copy_lock:
+            return self._compact_database(conn, state)
 
+    def _compact_database(self, conn: Any, state: dict[str, Any]) -> int:
+        """Run the compaction. The caller holds ``_search_copy_lock``."""
         self._executor.set_compaction_in_progress(True)
         _t0 = time.monotonic()
         db_path = Path(cast(str, self._connection_manager.db_path))
@@ -1877,7 +1933,8 @@ class DuckDBProvider(SerialDatabaseProvider):
         """Executor method for _get_all_embedding_tables - runs in DB thread."""
         tables = conn.execute(
             "SELECT table_name FROM information_schema.tables "
-            f"WHERE {_embedding_tables_where_clause()}"
+            "WHERE table_catalog = current_database() "
+            f"AND {_embedding_tables_where_clause()}"
         ).fetchall()
 
         return [table[0] for table in tables]
@@ -4034,8 +4091,10 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             # Lazy HNSW rebuild: crash recovery from a failed/mid-crash indexing run.
             # DuckDB will brute-force scan without an index — correct but slow.
-            if self._hnsw_enabled and not self._executor_hnsw_index_exists(
-                conn, table_name
+            if (
+                self._hnsw_enabled
+                and not self._connection_manager.is_read_only
+                and not self._executor_hnsw_index_exists(conn, table_name)
             ):
                 hnsw_name = _embedding_hnsw_index_name(query_dims)
                 logger.info(
