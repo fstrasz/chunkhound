@@ -1313,6 +1313,7 @@ def test_delete_only_batch_forwards_cancellation_token(monkeypatch, tmp_path):
 
     monkeypatch.setattr(_native(), "delete_paths", fake_delete_paths)
     provider = _HandoverProvider()
+    provider.execute_query = lambda query, params: [{"path": "sub/a.py"}]
     captured = _install_capturing_native(monkeypatch)
     consumer = rc.RustRealtimeConsumer(
         services=_FakeServices(provider), config=None, project_root=tmp_path

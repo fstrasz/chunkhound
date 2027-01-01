@@ -11,6 +11,7 @@ the database handover. They cover the Milestone 2 acceptance scenarios:
 - a failed batch leaves the database connected and retains ``last_error``
 - bulk ``run_rust_pipeline`` regression for the shared run-core extraction
 - a file edited while the MCP startup scan writes: no edit lost, no damage
+- deletes of never-indexed paths during the MCP startup scan: no handover
 """
 
 from __future__ import annotations
@@ -1132,3 +1133,78 @@ async def test_edit_during_startup_scan_is_kept_and_database_stays_readable(
         assert columns
         for table, column in columns:
             conn.execute(f'SELECT sum(hash("{column}")) FROM "{table}"').fetchone()
+
+
+@pytest.mark.asyncio
+async def test_never_indexed_deletes_during_startup_scan_take_no_handover(
+    tmp_path: Path, monkeypatch
+):
+    """Git's lock files and folders vanish while the startup scan owns the database.
+
+    Nothing can look them up then, so they are queued. They must not cost a
+    handover afterwards, and an indexed file deleted in the same window must
+    still leave the index.
+    """
+    root, _db_dir, config = _make_config(tmp_path)
+    git_dir = root / ".git"
+    (git_dir / "rebase-merge").mkdir(parents=True)
+    (git_dir / "index.lock").write_text("")
+    edited, removed = root / "edited.py", root / "removed.py"
+    _write(edited, "def original():\n    return 1\n")
+    _write(removed, "def removed():\n    return 1\n")
+
+    first = _Server(config)
+    await first.initialize()
+    await first._deferred_start_task
+    await first._scan_task
+    await first.cleanup()
+
+    _write(edited, "def offline_edit():\n    return 2\n", advance_mtime=10.0)
+
+    server = _Server(config)
+    scan_paused, scan_gate = threading.Event(), threading.Event()
+    later_releases: list[bool] = []
+    real_note = DuckDBProvider.note_rust_pipeline_progress
+    real_release = DuckDBProvider.release_for_rust_pipeline
+
+    def pausing_note(self: DuckDBProvider, phase: str) -> None:
+        if phase == "write-data" and not scan_paused.is_set():
+            scan_paused.set()
+            scan_gate.wait(timeout=30.0)
+        real_note(self, phase)
+
+    def recording_release(self: DuckDBProvider) -> None:
+        if scan_paused.is_set():
+            later_releases.append(True)
+        real_release(self)
+
+    monkeypatch.setattr(DuckDBProvider, "note_rust_pipeline_progress", pausing_note)
+    monkeypatch.setattr(DuckDBProvider, "release_for_rust_pipeline", recording_release)
+
+    await server.initialize()
+    try:
+        await _wait_until_async(scan_paused.is_set, message="paused scan")
+        status = server.realtime_indexing.rust_consumer.status
+        (git_dir / "index.lock").unlink()
+        (git_dir / "rebase-merge").rmdir()
+        await _wait_until_async(
+            lambda: status()["in_flight"] == 2, message="batch of git deletes"
+        )
+        removed.unlink()
+        await _wait_until_async(
+            lambda: status()["event_buffer_len"] + status()["pending"],
+            message="queued delete of the indexed file",
+        )
+        scan_gate.set()
+        await server._scan_task
+
+        provider = server.services.provider
+        await _wait_until_async(
+            lambda: _file_row(provider, removed) is None,
+            message="indexed file removed",
+        )
+        assert _text_hits(provider, "offline_edit")
+        assert len(later_releases) == 1, "only the indexed file needs a handover"
+    finally:
+        scan_gate.set()
+        await server.cleanup()
