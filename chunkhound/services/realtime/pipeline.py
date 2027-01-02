@@ -24,6 +24,7 @@ from chunkhound.providers.database.serial_executor import (
 )
 from chunkhound.services.indexing_coordinator import DiscoveryResult
 from chunkhound.services.realtime_path_filter import RealtimePathFilter
+from chunkhound.services.rust_handover import database_turn
 from chunkhound.services.rust_incremental_precheck import (
     FILE_STATE_SELECT,
     classify_files,
@@ -607,10 +608,12 @@ class RealtimePipelineMixin:
         """The embedding phase of a scan or resync, once its files are indexed.
 
         The outcome counts for the index that scan wrote, so idle repair does
-        not follow it with a second attempt.
+        not follow it with a second attempt. A realtime run that waited for the
+        scan goes first, and runs queued later wait for this pass.
         """
-        self.request_embedding_coverage_refresh(reconciled=True)
-        return await self._repair_missing_embeddings()
+        async with database_turn(self.services.provider):
+            self.request_embedding_coverage_refresh(reconciled=True)
+            return await self._repair_missing_embeddings()
 
     async def _run_idle_repair(self) -> None:
         """Run the pass a coverage check asked for, and report its failure."""

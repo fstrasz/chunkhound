@@ -1,5 +1,6 @@
 import asyncio
 import itertools
+import threading
 import time
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 import voyageai.error
 
 from chunkhound.services.realtime import rust_consumer
+from chunkhound.services.rust_handover import rust_database_handover
 from tests.contracts.mock_embed import MockEmbeddingProvider
 
 pytestmark = [
@@ -593,6 +595,39 @@ async def test_unchanged_resync_preserves_rejections(realtime_setup, monkeypatch
     (root / "new.py").write_text("def added():\n    return 1\n", encoding="utf-8")
     await _fresh_instance_resync(service)
     assert any("bad_input" in text for text in sent[1:])
+
+
+async def test_resync_waits_for_the_run_that_follows_its_scan(
+    realtime_setup, monkeypatch
+):
+    """A realtime run gets the database as the scan ends. The resync still
+    repairs the missing vectors and does not report itself as failed."""
+    service, root, _, services = realtime_setup
+    _daemon_server(service, services, root)
+    await _seed_unembedded(services, root / "unembedded.py")
+    process_directory = services.indexing_coordinator.process_directory
+    running = threading.Event()
+
+    def realtime_run():
+        with rust_database_handover(services.provider):
+            running.set()
+            time.sleep(0.5)
+
+    worker = threading.Thread(target=realtime_run)
+
+    async def scan_then_realtime_run(*args, **kwargs):
+        result = await process_directory(*args, **kwargs)
+        worker.start()
+        assert await asyncio.to_thread(running.wait, 10)
+        return result
+
+    monkeypatch.setattr(
+        services.indexing_coordinator, "process_directory", scan_then_realtime_run
+    )
+    resync = (await _fresh_instance_resync(service))["resync"]
+    worker.join(10)
+    assert (resync["performed_count"], resync["last_error"]) == (1, None)
+    assert await services.embedding_service.count_chunks_missing_embeddings() == 0
 
 
 async def test_runtime_resync_refreshes_coverage_without_file_events(
