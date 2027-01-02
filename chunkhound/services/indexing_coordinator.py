@@ -67,6 +67,7 @@ from .base_service import BaseService
 from .chunk_cache_service import ChunkCacheService
 from .parsed_file_result import ParsedFileResult
 from .progress_utils import _update_speed_field
+from .rust_handover import database_turn
 from .rust_incremental_precheck import RustRunPlan, plan_rust_run
 
 
@@ -1083,6 +1084,21 @@ class IndexingCoordinator(BaseService):
             )
             self._root_identity_validated = True
 
+        # One turn from before discovery until the scan's own Rust run has ended.
+        # A realtime batch that indexed a new file after discovery passed it
+        # would leave a row that the cleanup takes for a deleted file.
+        async with database_turn(self._db):
+            return await self._process_directory_in_turn(
+                directory, patterns, exclude_patterns
+            )
+
+    async def _process_directory_in_turn(
+        self,
+        directory: Path,
+        patterns: list[str] | None,
+        exclude_patterns: list[str] | None,
+    ) -> dict[str, Any]:
+        """Run ``process_directory`` while holding ``database_turn``."""
         try:
             import time as _t
 
@@ -1606,7 +1622,8 @@ class IndexingCoordinator(BaseService):
             size_before = 0
 
         try:
-            compacted_size = await self._db.compact_database_async()
+            async with database_turn(self._db):
+                compacted_size = await self._db.compact_database_async()
         except NotImplementedError:
             return {"status": "skipped", "reason": "No compaction support"}
         except Exception as e:

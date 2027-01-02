@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
+import time
 from pathlib import Path
 
 import duckdb
@@ -29,6 +31,7 @@ from chunkhound.providers.database.serial_database_provider import (
 from chunkhound.registry import configure_registry, create_indexing_coordinator
 from chunkhound.services import indexing_coordinator as coordinator_module
 from chunkhound.services.directory_indexing_service import DirectoryIndexingService
+from chunkhound.services.rust_handover import rust_database_handover
 from chunkhound.services.rust_incremental_precheck import (
     RustIncrementalWork,
     RustRunPlan,
@@ -140,6 +143,65 @@ def test_editing_one_file_reindexes_it_and_keeps_every_other_file(
     assert coordinator._db.search_regex("gamma_marker")[0]
     disconnect_registry_db()
     assert files_table_paths(db_dir) == {"alpha.py", "beta.py", "gamma.py"}
+
+
+def test_a_scan_gets_its_turn_between_back_to_back_realtime_runs(tmp_path):
+    """A scan that meets a realtime run waits for it, is not overtaken by the
+    runs that follow, and indexes the files. A cancelled wait, as at shutdown,
+    ends at once and does not keep the database."""
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    for name in ("alpha.py", "beta.py"):
+        (root / name).write_text(f"def {name[:-3]}_marker():\n    return 1\n")
+    config = _config(root, tmp_path / "db")
+    configure_registry(config)
+    coordinator = create_indexing_coordinator()
+    db = coordinator._db
+    service = DirectoryIndexingService(indexing_coordinator=coordinator, config=config)
+    asyncio.run(service.process_directory(root, no_embeddings=True))
+    (root / "alpha.py").write_text("def alpha_edited_marker():\n    return 2\n")
+
+    runs: list[float] = []
+    running, stop = threading.Event(), threading.Event()
+
+    def realtime_runs() -> None:
+        while not stop.is_set():
+            with rust_database_handover(db):
+                runs.append(time.monotonic())
+                running.set()
+                time.sleep(0.3)
+
+    async def cancel_a_waiting_scan_then_scan() -> tuple[int, int]:
+        waiting = asyncio.create_task(
+            service.process_directory(root, no_embeddings=True)
+        )
+        await asyncio.sleep(0.05)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        before = len(runs)
+        stats = await asyncio.wait_for(
+            service.process_directory(root, no_embeddings=True), timeout=30
+        )
+        return stats.files_processed, len(runs) - before
+
+    worker = threading.Thread(target=realtime_runs)
+    worker.start()
+    try:
+        assert running.wait(10)
+        files_processed, overtaken_by = asyncio.run(cancel_a_waiting_scan_then_scan())
+    finally:
+        stop.set()
+        worker.join(10)
+
+    assert files_processed == 1
+    assert overtaken_by <= 2, "realtime runs kept overtaking the waiting scan"
+    assert db.rust_pipeline_ownership.acquire(blocking=False), "ownership leaked"
+    db.rust_pipeline_ownership.release()
+    assert db.search_regex("alpha_edited_marker")[0]
+    assert db.search_regex("beta_marker")[0]
+    disconnect_registry_db()
 
 
 def _execute(db_dir: Path, sql: str, params: list[object]) -> None:

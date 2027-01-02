@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import shutil
 import subprocess
 import sys
@@ -1244,6 +1245,42 @@ async def test_truncated_polls_remove_deleted_files_and_requeue_nothing(
         assert not (await polling())["last_snapshot_truncated"]
         assert kept not in [path for _, path in submitted]
         assert await has_row(kept)
+    finally:
+        await service.stop()
+        services.provider.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_first_poll_queues_only_what_the_index_does_not_have(
+    tmp_path: Path,
+) -> None:
+    """Polling starts on an index that is already filled. Queueing every file
+    then keeps the database busy with runs that change nothing."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    same, touched, edited, new = (
+        root / f"{n}.py" for n in ("same", "touched", "edited", "new")
+    )
+    for path in (same, touched, edited):
+        path.write_text("X = 1\n", encoding="utf-8")
+    db = tmp_path / "seeded.duckdb"
+    config = _build_config(root, db, realtime_backend="polling")
+    services = create_services(db, config)
+    services.provider.connect()
+    service = RealtimeIndexingService(services, config)
+    submitted: list[tuple[str, Path]] = []
+    _counting_submit(service, submitted)
+    try:
+        await services.indexing_coordinator.process_directory(root, ["**/*.py"])
+        # A fresh worktree on a copied index: a new mtime, the same bytes.
+        os.utime(touched, (1.0, 1.0))
+        edited.write_text("X = 22\n", encoding="utf-8")
+        new.write_text("X = 3\n", encoding="utf-8")
+
+        await service.start(root)
+        assert await service.wait_for_file_indexed(edited, timeout=15)
+        assert await service.wait_for_file_indexed(new, timeout=15)
+        assert sorted(submitted) == [("created", edited), ("created", new)]
     finally:
         await service.stop()
         services.provider.disconnect()

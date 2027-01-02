@@ -1,6 +1,5 @@
 """DatabaseProvider protocol for ChunkHound - abstract interface for database implementations."""
 
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -8,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from chunkhound.core.models import Chunk, Embedding, File
 
 if TYPE_CHECKING:  # services import this module, so a runtime import would cycle
+    from chunkhound.providers.database.serial_executor import DatabaseOwnership
     from chunkhound.services.embedding_service import EmbeddingService
     from chunkhound.services.indexing_coordinator import IndexingCoordinator
     from chunkhound.services.search_service import SearchService
@@ -82,11 +82,13 @@ class DatabaseProvider(Protocol):
         ...
 
     @property
-    def rust_pipeline_ownership(self) -> threading.Lock:
+    def rust_pipeline_ownership(self) -> "DatabaseOwnership":
         """Lock held for the whole of one handover of the file to a Rust run.
 
         Taken by `chunkhound.services.rust_handover` before the release and
         kept until the reconnect, so two Rust runs never own the file at once.
+        A scan holds it from before it lists the files. Waiters get it in the
+        order they asked.
         """
         ...
 

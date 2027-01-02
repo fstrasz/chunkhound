@@ -52,7 +52,7 @@ from chunkhound.utils.hashing import compute_file_hash
 # snapshot (src/db/duckdb_backend/read.rs FILE_STATE_SELECT): casting the
 # naive stored TIMESTAMP back through TIMESTAMPTZ reverses the local-time
 # shift applied when it was written.
-_FILE_STATE_SELECT = (
+FILE_STATE_SELECT = (
     "SELECT path, EXTRACT(EPOCH FROM modified_time::TIMESTAMPTZ) AS mtime, "
     "size, content_hash FROM files"
 )
@@ -156,7 +156,7 @@ async def find_rust_incremental_work(
     """
 
     def _run() -> RustIncrementalWork:
-        rows = db.execute_query(_FILE_STATE_SELECT, [])
+        rows = db.execute_query(FILE_STATE_SELECT, [])
         work = classify_files(
             rows, files, project_root, mtime_epsilon, cleanup_scope=cleanup_scope
         )

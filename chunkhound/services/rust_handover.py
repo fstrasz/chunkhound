@@ -4,7 +4,7 @@ Both bulk indexing (`run_rust_indexing_phase`) and the opt-in realtime Rust
 consumer run the native pipeline, which opens its own DuckDB connection under a
 lease. Python must disconnect first and reconnect afterwards. Releasing opens a
 Python connection and checkpoints, which damages a file another Rust run is
-writing, so a handover first waits for `db.rust_pipeline_ownership` and keeps it
+writing, so a handover needs `db.rust_pipeline_ownership` first and keeps it
 until Python has reconnected. The sequence —
 move MCP searches to a copy of the index while an MCP server starts up, publish
 the ownership flag *before* the (possibly slow) release so concurrent
@@ -14,14 +14,15 @@ when the run raised — is subtle enough that it must live in one place.
 
 Extracted from `rust_pipeline_runner.run_rust_indexing_phase` so the bulk path
 and the realtime consumer share one definition.
+
+A scan takes its turn with ``database_turn`` before it lists the files, and runs
+Rust inside that turn.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
-
-_OWNERSHIP_POLL_SECONDS = 0.05
 
 
 @contextmanager
@@ -29,7 +30,7 @@ def rust_database_handover(db: Any | None) -> Iterator[None]:
     """Hand the database file to a native Rust run once no other run owns it.
 
     Blocks the calling thread while it waits. On an event loop, use
-    ``run_with_rust_database``.
+    ``run_with_rust_database`` inside ``database_turn``.
     """
     if db is None:
         yield
@@ -45,15 +46,10 @@ def rust_database_handover(db: Any | None) -> Iterator[None]:
 async def run_with_rust_database[T](db: Any, run: Callable[[], Awaitable[T]]) -> T:
     """Await ``run()`` inside a handover, without blocking the event loop.
 
-    Once the database is owned, a cancellation reaches only ``run()``: the
-    release and the reconnect always complete before ownership is given up, and
-    the cancellation is raised afterwards.
+    The caller holds ``database_turn``. A cancellation reaches only ``run()``:
+    the release and the reconnect always complete before this returns, so before
+    ownership is given up, and the cancellation is raised afterwards.
     """
-    # Polled, not awaited in a thread: a cancelled wait then never leaves a
-    # thread behind that takes the lock with nobody to release it.
-    while not db.rust_pipeline_ownership.acquire(blocking=False):
-        await asyncio.sleep(_OWNERSHIP_POLL_SECONDS)
-
     loop = asyncio.get_running_loop()
     cancelled = False
 
@@ -68,19 +64,31 @@ async def run_with_rust_database[T](db: Any, run: Callable[[], Awaitable[T]]) ->
                 cancelled = True
         return future.result()
 
+    await finish(loop.run_in_executor(None, _release, db))
     try:
-        await finish(loop.run_in_executor(None, _release, db))
-        try:
-            if cancelled:
-                raise asyncio.CancelledError
-            result = await finish(asyncio.ensure_future(run()), cancel=True)
-        finally:
-            await finish(loop.run_in_executor(None, _reconnect, db))
+        if cancelled:
+            raise asyncio.CancelledError
+        result = await finish(asyncio.ensure_future(run()), cancel=True)
     finally:
-        db.rust_pipeline_ownership.release()
+        await finish(loop.run_in_executor(None, _reconnect, db))
     if cancelled:
         raise asyncio.CancelledError
     return result
+
+
+@asynccontextmanager
+async def database_turn(db: Any) -> AsyncIterator[None]:
+    """Wait until no Rust run owns the database, and hold off runs until the exit.
+
+    Python keeps its connection, so searches go on. The body hands the database
+    to Rust only with ``run_with_rust_database``; ``rust_database_handover``
+    would wait for this turn to end.
+    """
+    await db.rust_pipeline_ownership.acquire_async()
+    try:
+        yield
+    finally:
+        db.rust_pipeline_ownership.release()
 
 
 def _release(db: Any) -> None:

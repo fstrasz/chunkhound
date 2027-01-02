@@ -9,7 +9,8 @@ import contextvars
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from loguru import logger
@@ -126,6 +127,84 @@ def _should_sample_auto_compaction(operation_name: str) -> bool:
     return random.randint(0, COMPACT_SAMPLE_INTERVAL - 1) == 0
 
 
+class DatabaseOwnership:
+    """Lock over the database file that waiters get in the order they asked.
+
+    The realtime consumer can start the next Rust run right after the last one
+    ended. ``threading.Lock`` would let it retake the file every time, ahead of a
+    scan that has waited for the whole run.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._held = False
+        self._waiting: deque[Future[None]] = deque()
+
+    def acquire(self, blocking: bool = True) -> bool:
+        """Take ownership, blocking the calling thread until it is this one's turn.
+
+        With ``blocking=False``, returns False at once when it is owned.
+        """
+        if not blocking:
+            with self._lock:
+                if self._held:
+                    return False
+                self._held = True
+                return True
+        turn = self._join_queue()
+        try:
+            turn.result()
+        except BaseException:
+            self._leave_queue(turn)
+            raise
+        return True
+
+    async def acquire_async(self) -> None:
+        """Take ownership without blocking the event loop.
+
+        A cancelled wait leaves the queue, so it never ends up owning the file.
+        """
+        turn = self._join_queue()
+        try:
+            await asyncio.wrap_future(turn)
+        except BaseException:
+            self._leave_queue(turn)
+            raise
+
+    def release(self) -> None:
+        """Hand ownership to the longest waiter, if there is one."""
+        with self._lock:
+            while self._waiting:
+                turn = self._waiting.popleft()
+                if turn.set_running_or_notify_cancel():
+                    break
+            else:
+                self._held = False
+                return
+        turn.set_result(None)
+
+    def _join_queue(self) -> Future[None]:
+        turn: Future[None] = Future()
+        with self._lock:
+            if self._held:
+                self._waiting.append(turn)
+                return turn
+            self._held = True
+        turn.set_result(None)
+        return turn
+
+    def _leave_queue(self, turn: Future[None]) -> None:
+        # Not cancellable any more: ownership was already handed to this turn.
+        if not turn.cancel():
+            self.release()
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
 class SerialDatabaseExecutor:
     """Thread-safe executor for single-threaded database operations.
 
@@ -159,8 +238,10 @@ class SerialDatabaseExecutor:
         self._rust_pipeline_in_progress = threading.Event()
         # Held by the one handover whose Rust run owns the file, from before
         # Python releases it until Python has reconnected. The flag above only
-        # rejects Python operations; this lock makes handovers take turns.
-        self.rust_pipeline_ownership = threading.Lock()
+        # rejects Python operations; this lock makes handovers take turns. A
+        # scan holds it from before it lists the files, so it waits for a run
+        # that is under way instead of being rejected by the flag.
+        self.rust_pipeline_ownership = DatabaseOwnership()
         # Heartbeat of the Rust run holding the file: when the hold started,
         # and the (monotonic time, phase) of the last progress callback from
         # each stage. The main stage is the main, parse and embed threads; the

@@ -1,7 +1,6 @@
 """Base class for database providers requiring single-threaded execution."""
 
 import asyncio
-import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
@@ -19,7 +18,10 @@ from chunkhound.providers.database.lifecycle import (
     owns_readiness,
     readiness_owner,
 )
-from chunkhound.providers.database.serial_executor import SerialDatabaseExecutor
+from chunkhound.providers.database.serial_executor import (
+    DatabaseOwnership,
+    SerialDatabaseExecutor,
+)
 from chunkhound.utils.logging_guard import log_if_not_mcp
 
 # Type hinting only
@@ -255,7 +257,7 @@ class SerialDatabaseProvider(ABC):
             self._executor.clear_thread_local()
 
     @property
-    def rust_pipeline_ownership(self) -> threading.Lock:
+    def rust_pipeline_ownership(self) -> DatabaseOwnership:
         """Lock held for the whole of one handover of the file to a Rust run."""
         return self._executor.rust_pipeline_ownership
 

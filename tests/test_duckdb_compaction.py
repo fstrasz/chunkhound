@@ -45,6 +45,7 @@ from chunkhound.providers.database.duckdb.schema_constants import (
 from chunkhound.providers.database.duckdb_provider import DuckDBProvider
 from chunkhound.providers.database.serial_executor import (
     DatabaseCompactionInProgressError,
+    DatabaseOwnership,
     DatabaseRustPipelineInProgressError,
 )
 from chunkhound.services.directory_indexing_service import DirectoryIndexingService
@@ -1736,6 +1737,8 @@ class TestIndexingCoordinatorCompactionContract:
         db_path.write_bytes(b"x" * 100)
 
         class _Db:
+            rust_pipeline_ownership = DatabaseOwnership()
+
             def __init__(self, path: Path) -> None:
                 self.db_path = path
 
@@ -1757,6 +1760,7 @@ class TestIndexingCoordinatorCompactionContract:
     async def test_unsupported_provider_is_skipped(self, tmp_path: Path) -> None:
         class _Db:
             db_path = ":memory:"
+            rust_pipeline_ownership = DatabaseOwnership()
 
             async def compact_database_async(self) -> int:
                 raise NotImplementedError
@@ -1771,6 +1775,7 @@ class TestIndexingCoordinatorCompactionContract:
     async def test_compaction_error_is_reported(self, tmp_path: Path) -> None:
         class _Db:
             db_path = ":memory:"
+            rust_pipeline_ownership = DatabaseOwnership()
 
             async def compact_database_async(self) -> int:
                 raise RuntimeError("boom")

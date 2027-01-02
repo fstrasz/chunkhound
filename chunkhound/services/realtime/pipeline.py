@@ -24,6 +24,10 @@ from chunkhound.providers.database.serial_executor import (
 )
 from chunkhound.services.indexing_coordinator import DiscoveryResult
 from chunkhound.services.realtime_path_filter import RealtimePathFilter
+from chunkhound.services.rust_incremental_precheck import (
+    FILE_STATE_SELECT,
+    classify_files,
+)
 
 from .events import SimpleEventHandler
 
@@ -62,7 +66,8 @@ class PollingMemory:
     # earlier ones under paths it could not read.
     known: dict[Path, tuple[int, int]] = field(default_factory=dict)
     # True if the last pass was: files may exist that ``known`` does not list.
-    partial: bool = False
+    # Before the first pass that is every file.
+    partial: bool = True
     # The last index row checked in the current round, None between rounds.
     recheck_after: str | None = None
     # True while another round must follow the current one.
@@ -788,28 +793,20 @@ class RealtimePipelineMixin:
     def _files_matching_index(
         self, root: Path, files: dict[Path, tuple[int, int]]
     ) -> frozenset[Path]:
-        """Return the files whose index row has their current mtime and size."""
+        """Return the files whose current content the index has, as a scan decides.
+
+        A fresh worktree on a copied index has new mtimes and the same content.
+        """
         if not files:
             return frozenset()
-        by_row = {path.relative_to(root).as_posix(): path for path in files}
         rows = self.services.provider.execute_query(
-            "SELECT path, size, "
-            "EXTRACT(EPOCH FROM modified_time::TIMESTAMPTZ) AS mtime "
-            "FROM files WHERE path IN (SELECT unnest(?::VARCHAR[]))",
-            [list(by_row)],
+            f"{FILE_STATE_SELECT} WHERE path IN (SELECT unnest(?::VARCHAR[]))",
+            [[path.relative_to(root).as_posix() for path in files]],
         )
-        tolerance = rust_mtime_epsilon(self.config)
-        matching = set()
-        for row in rows:
-            path = by_row[row["path"]]
-            mtime_ns, size = files[path]
-            if (
-                row["mtime"] is not None
-                and row["size"] == size
-                and abs(float(row["mtime"]) - mtime_ns / 1e9) <= tolerance
-            ):
-                matching.add(path)
-        return frozenset(matching)
+        work = classify_files(
+            rows, list(files), root, rust_mtime_epsilon(self.config), None
+        )
+        return frozenset(files.keys() - set(work.changed))
 
     def _no_longer_admitted(
         self, path_filter: RealtimePathFilter, paths: list[Path]
@@ -1027,7 +1024,7 @@ class RealtimePipelineMixin:
 
                     for file_path, current_fingerprint in current_files.items():
                         if file_path not in memory.known:
-                            # Earlier truncated walks may have left it out.
+                            # New to polling, not always to the index.
                             if file_path in snapshot.indexed:
                                 continue
                             logger.debug(f"Polling detected new file: {file_path}")
